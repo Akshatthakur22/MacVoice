@@ -16,7 +16,7 @@ public enum GlobalShortcutError: Error, LocalizedError {
 /// event loop is running. The callback executes on that event loop.
 public final class GlobalShortcut {
     public static let defaultKeyCode = UInt32(kVK_Space)
-    public static let defaultModifiers = UInt32(controlKey | optionKey)
+    public static let defaultModifiers = UInt32(optionKey)
 
     public private(set) var keyCode: UInt32
     public private(set) var modifiers: UInt32

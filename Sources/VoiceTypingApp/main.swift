@@ -86,7 +86,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     private var shortcutCaptureButton: ShortcutCaptureButton!
     private var shortcutSummary: NSTextField!
     private var shortcutHomeButton: NSButton!
-    private var shortcutDisplay = "⌃⌥Space"
+    private var shortcutDisplay = "⌥Space"
     private var customWordsTextView: NSTextView!
     private var replacementsTextView: NSTextView!
     private var vocabularyStatus: NSTextField!
@@ -152,9 +152,10 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        preserveLegacyShortcutDefaultForExistingUsers()
         let savedShortcut = UserDefaults.standard.dictionary(forKey: "shortcut")
         if let savedShortcut {
-            shortcutDisplay = savedShortcut["display"] as? String ?? "⌃⌥Space"
+            shortcutDisplay = savedShortcut["display"] as? String ?? "⌥Space"
         }
         migrateTextTierPreferenceIfNeeded()
         buildMenu()
@@ -190,7 +191,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
                 try fallback.start(onPress: onShortcut)
                 self.shortcut = fallback
                 UserDefaults.standard.removeObject(forKey: "shortcut")
-                shortcutDisplay = "⌃⌥Space"
+                shortcutDisplay = "⌥Space"
                 updateShortcutUI()
                 setStatus("Saved shortcut was unavailable, so MacVoice restored the default · \(shortcutDisplay)")
             } catch {
@@ -662,6 +663,26 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     /// walks them through permissions, or confirms the install worked. So
     /// this one case gets an explicit window, exactly once.
     private static let hasLaunchedBeforeKey = "hasLaunchedBefore"
+
+    /// The global shortcut default changed from Control+Option+Space to
+    /// Option+Space. A brand-new install should just get the new default -
+    /// but anyone who already ran a prior build and never customized their
+    /// shortcut has no "shortcut" key in UserDefaults either, which looks
+    /// identical to a fresh install. Without this, their muscle-memory
+    /// shortcut would silently stop working on update and a different one
+    /// would silently start, with no indication why. Checked and pinned
+    /// *before* `showControlWindowOnFirstLaunch()` flips `hasLaunchedBefore`
+    /// to true, so this only ever fires once, for existing users only.
+    private func preserveLegacyShortcutDefaultForExistingUsers() {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: Self.hasLaunchedBeforeKey),
+              defaults.dictionary(forKey: "shortcut") == nil else { return }
+        defaults.set(
+            ["keyCode": Int(kVK_Space), "modifiers": Int(controlKey | optionKey), "display": "⌃⌥Space"],
+            forKey: "shortcut"
+        )
+    }
+
     private func showControlWindowOnFirstLaunch() {
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: Self.hasLaunchedBeforeKey) else { return }
@@ -738,7 +759,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
             try shortcut.update(keyCode: GlobalShortcut.defaultKeyCode, modifiers: GlobalShortcut.defaultModifiers)
             stopShortcutRecording()
             UserDefaults.standard.removeObject(forKey: "shortcut")
-            shortcutDisplay = "⌃⌥Space"
+            shortcutDisplay = "⌥Space"
             updateShortcutUI()
             setStatus("Default shortcut restored · \(shortcutDisplay)")
         } catch {
