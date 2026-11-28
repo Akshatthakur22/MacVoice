@@ -13,7 +13,10 @@ public struct TextReplacement: Sendable, Equatable {
 
 /// The user's custom words and replacements, edited as plain text in Settings.
 ///
-/// - Custom words bias Apple's recognizer toward those spellings (both modes).
+/// - Custom words are passed to Apple's recognizer as contextual strings, but
+///   SpeechTranscriber (the default engine) ignores them; only
+///   DictationTranscriber uses them. In Polished mode, `VocabularyCorrector`
+///   rewrites near-misses to the exact spelling.
 /// - Replacements rewrite recognized text in Polished mode.
 public struct Vocabulary: Sendable, Equatable {
     public static let maximumContextualStrings = 100

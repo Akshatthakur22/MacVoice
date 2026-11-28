@@ -40,6 +40,15 @@ public actor VoiceTypingSession {
     private let typingOutput: any TypingOutput
     private let polishingMode: PolishingMode
     private let polishingCoordinator: PolishingCoordinator
+    /// Verbatim mode skips the polisher (it is meant to send the recognizer's
+    /// words essentially unchanged), so without this, custom vocabulary had no
+    /// way to take effect: Apple's SpeechTranscriber ignores the recognizer's
+    /// contextual-strings hint (see `AppleSpeechAnalyzerRecognizer`), and the
+    /// polisher that would otherwise fix a near-miss never runs. Corrects only
+    /// the delta just confirmed, so a custom term split across two deltas by
+    /// the live word-by-word stream can still be missed; Polished mode, which
+    /// corrects whole phrases, does not have that gap.
+    private let vocabularyCorrector: VocabularyCorrector
     private var reconciler = TranscriptReconciler()
     private var audioContinuation: AsyncStream<PCMFrame>.Continuation?
     private var updateContinuation: AsyncStream<SpeechRecognitionUpdate>.Continuation?
@@ -50,15 +59,29 @@ public actor VoiceTypingSession {
     private var cleanupGeneration: UInt64 = 0
     private var cleanupResult: CleanupResult?
     private var generation: UInt64 = 0
+    private let captureTailSeconds: Double
 
+    /// - Parameter captureTailSeconds: How long the microphone keeps recording
+    ///   after `stop()`. People release the shortcut while still finishing the
+    ///   last syllable; closing the microphone at once clipped the last word.
+    /// - Parameter maxPendingPolishPhrases: How many confirmed phrases may
+    ///   queue up behind a slow polisher before the rest of the session is
+    ///   typed verbatim. Raise this for a model-backed polisher, whose
+    ///   per-phrase cost is far higher than the native one's.
     public init(audioCapture: any AudioCapturing, recognizer: any SpeechRecognizer, typingEngine: any TypingOutput,
                 polisher: any TranscriptPolisher = PassthroughTranscriptPolisher(),
-                polishingMode: PolishingMode = .verbatim) {
+                polishingMode: PolishingMode = .verbatim,
+                maxPendingPolishPhrases: Int = 16,
+                captureTailSeconds: Double = 0.3,
+                vocabularyCorrector: VocabularyCorrector = VocabularyCorrector(words: [])) {
+        self.captureTailSeconds = max(0, captureTailSeconds)
         self.audioCapture = audioCapture
         self.recognizer = recognizer
         self.typingOutput = typingEngine
         self.polishingMode = polishingMode
-        self.polishingCoordinator = PolishingCoordinator(engine: typingEngine, polisher: polisher, mode: polishingMode)
+        self.polishingCoordinator = PolishingCoordinator(
+            engine: typingEngine, polisher: polisher, mode: polishingMode, maxPendingPhrases: maxPendingPolishPhrases)
+        self.vocabularyCorrector = vocabularyCorrector
     }
 
     public func setStateChangeHandler(_ handler: ((VoiceTypingState) -> Void)?) {
@@ -210,7 +233,8 @@ public actor VoiceTypingSession {
                 return
             }
             guard !stableDelta.isEmpty else { return }
-            typingOutput.append(stableDelta, completion: { [weak self] result in
+            let text = vocabularyCorrector.isEmpty ? stableDelta : vocabularyCorrector.correct(stableDelta)
+            typingOutput.append(text, completion: { [weak self] result in
                 guard case .failure(let error) = result else { return }
                 Task { await self?.fail(error, sessionGeneration: sessionGeneration) }
             })
@@ -242,8 +266,19 @@ public actor VoiceTypingSession {
         case .failed(let message): setState(.failed(message))
         }
 
-        audioCapture.stop()
-        audioContinuation?.finish()
+        // A normal stop keeps recording briefly so the last word is complete;
+        // a failure closes the microphone at once.
+        let captureTail: Double
+        switch result {
+        case .stopped: captureTail = captureTailSeconds
+        case .failed: captureTail = 0
+        }
+        let capture = audioCapture
+        let audioInput = audioContinuation
+        if captureTail == 0 {
+            capture.stop()
+            audioInput?.finish()
+        }
         let startup = recognizerStartTask
         let audio = audioTask
         let updates = updateTask
@@ -259,6 +294,11 @@ public actor VoiceTypingSession {
         }
 
         let task = Task {
+            if captureTail > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(captureTail * 1_000_000_000))
+                capture.stop()
+                audioInput?.finish()
+            }
             startup?.cancel()
             if shouldCancelAudio { audio?.cancel() }
             if let startup { _ = try? await startup.value }

@@ -1,0 +1,87 @@
+name: Release
+
+# Fires on a version tag push, e.g.:  git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    # VERIFY THIS before relying on it: this app requires the macOS 26 SDK
+    # (see Package.swift / README). GitHub's hosted macOS runner images lag
+    # behind new macOS releases, so this label may need to change to
+    # whatever image currently ships Xcode with the macOS 26 SDK - check
+    # https://github.com/actions/runner-images for current availability.
+    # The "Show toolchain" step below will tell you immediately if this is
+    # wrong (the build step will fail with a missing-SDK error).
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.release.outputs.VERSION }}
+      sha256: ${{ steps.release.outputs.SHA256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Build, ad-hoc sign, and zip MacVoice.app
+        id: release
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          ./scripts/release.sh
+          cat dist/release.env >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            "dist/MacVoice.zip" \
+            --title "MacVoice ${{ github.ref_name }}" \
+            --generate-notes
+
+  # Pushes the new version + sha256 straight to your separate homebrew-tap
+  # repo's Casks/mac-voice.rb. Skips itself (rather than failing the whole
+  # run) until you've created that repo and the TAP_REPO_TOKEN secret - see
+  # doc/RELEASING.md.
+  bump-homebrew-tap:
+    needs: build-and-release
+    if: ${{ secrets.TAP_REPO_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: Akshatthakur22/homebrew-tap
+          token: ${{ secrets.TAP_REPO_TOKEN }}
+          path: homebrew-tap
+
+      - name: Bump version and sha256 in the cask
+        run: |
+          cd homebrew-tap
+          VERSION="${{ needs.build-and-release.outputs.version }}"
+          SHA256="${{ needs.build-and-release.outputs.sha256 }}"
+          test -n "$VERSION" && test -n "$SHA256"
+          sed -i -E "s/version \"[^\"]*\"/version \"$VERSION\"/" Casks/mac-voice.rb
+          sed -i -E "s/sha256 \"[^\"]*\"/sha256 \"$SHA256\"/" Casks/mac-voice.rb
+
+      - name: Commit and push
+        run: |
+          cd homebrew-tap
+          git config user.name "macvoice-release-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add Casks/mac-voice.rb
+          if git diff --cached --quiet; then
+            echo "Cask already up to date, nothing to commit."
+            exit 0
+          fi
+          git commit -m "mac-voice ${{ needs.build-and-release.outputs.version }}"
+          git push

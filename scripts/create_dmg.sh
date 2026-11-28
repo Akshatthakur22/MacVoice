@@ -15,12 +15,15 @@ STAGING_DIR="$DIST_DIR/dmg_staging"
 APPLE_DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application:" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
 SIGNING_IDENTITY=${MACVOICE_CODESIGN_IDENTITY:-$APPLE_DEV_ID}
 
-echo "==> Building optimized Release binary..."
+echo "==> Building optimized universal (arm64 + x86_64) Release binary..."
 # Always rebuild so the DMG never ships a stale binary.
 cd "$REPO_ROOT"
-swift build -c release --product VoiceTypingApp
-BIN_PATH="$(swift build -c release --show-bin-path)/VoiceTypingApp"
-echo "--> Architectures: $(lipo -archs "$BIN_PATH")"
+swift build -c release --arch arm64 --arch x86_64 --product VoiceTypingApp
+BIN_PATH="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/VoiceTypingApp"
+ARCHS="$(lipo -archs "$BIN_PATH")"
+echo "--> Architectures: $ARCHS"
+case " $ARCHS " in *" arm64 "*) ;; *) echo "ERROR: missing arm64 in universal binary, got: $ARCHS" >&2; exit 1 ;; esac
+case " $ARCHS " in *" x86_64 "*) ;; *) echo "ERROR: missing x86_64 in universal binary, got: $ARCHS" >&2; exit 1 ;; esac
 
 echo "==> Packaging MacVoice.app bundle..."
 rm -rf "$APP_BUNDLE"

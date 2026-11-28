@@ -67,6 +67,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     private var recognizer: AppleSpeechAnalyzerRecognizer?
     private var previousState: VoiceTypingState = .idle
     private var accessibilityPollTimer: Timer?
+    private var appleIntelligencePollTimer: Timer?
     private var launchAtLoginCheckbox: NSButton!
     private var soundFeedbackCheckbox: NSButton!
     private var compatibilityTypingCheckbox: NSButton!
@@ -80,6 +81,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     private var modePicker: NSPopUpButton!
     private var polisherStatus: NSTextField!
     private var polisherSection: NSStackView!
+    private var appleIntelligenceCTAButton: NSButton!
     private var statusSymbol: NSImageView!
     private var shortcutCaptureButton: ShortcutCaptureButton!
     private var shortcutSummary: NSTextField!
@@ -106,11 +108,55 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     private static let defaultWordsText = "# One word or phrase per line. Examples:\nAPI\nMacVoice"
     private static let defaultReplacementsText = "# What you say => what to type. Example:\nmac voice => MacVoice"
 
+    /// Three-way Settings choice. Superseded "typingMode" (verbatim/polished
+    /// only); migrated once in `migrateTextTierPreferenceIfNeeded()`.
+    private enum TextTier: String, CaseIterable {
+        case basic, polished, ai
+        var polishingMode: PolishingMode { self == .basic ? .verbatim : .polished }
+        var displayName: String {
+            switch self {
+            case .basic: return "Basic"
+            case .polished: return "Polished"
+            case .ai: return "AI"
+            }
+        }
+    }
+    private static let textTierKey = "textTier"
+    private static let legacyTypingModeKey = "typingMode"
+
+    /// Runs once at launch, before the first `configureSession()`, so an
+    /// existing user's choice survives the move to three tiers.
+    private func migrateTextTierPreferenceIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: Self.textTierKey) == nil else { return }
+        guard let legacy = defaults.string(forKey: Self.legacyTypingModeKey),
+              let mode = PolishingMode(rawValue: legacy) else { return }
+        defaults.set((mode == .polished ? TextTier.polished : TextTier.basic).rawValue, forKey: Self.textTierKey)
+    }
+
+    /// The active tier: the user's stored choice, or — on first run, with no
+    /// stored choice at all — AI if it's available on this Mac, else Polished.
+    /// That first-run pick is itself persisted, so it only happens once.
+    private func resolvedTextTier() -> TextTier {
+        let defaults = UserDefaults.standard
+        if let stored = defaults.string(forKey: Self.textTierKey), let tier = TextTier(rawValue: stored) {
+            return tier
+        }
+        let tier: TextTier = Self.appleIntelligenceAvailability() == .available ? .ai : .polished
+        defaults.set(tier.rawValue, forKey: Self.textTierKey)
+        return tier
+    }
+
+    private static func appleIntelligenceAvailability(for locale: Locale = .current) -> AppleIntelligenceAvailability {
+        AppleIntelligence.availability(for: locale)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let savedShortcut = UserDefaults.standard.dictionary(forKey: "shortcut")
         if let savedShortcut {
             shortcutDisplay = savedShortcut["display"] as? String ?? "⌃⌥Space"
         }
+        migrateTextTierPreferenceIfNeeded()
         buildMenu()
         buildControlWindow()
         registerSleepWakeNotifications()
@@ -159,6 +205,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         accessibilityPollTimer?.invalidate()
+        appleIntelligencePollTimer?.invalidate()
         shortcut?.stop()
         let currentSession = session
         let startCoordinator = sessionStartCoordinator
@@ -311,8 +358,8 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         let modeTitle = NSTextField(labelWithString: "Choose how MacVoice handles recognized speech")
         modeTitle.font = .systemFont(ofSize: 14, weight: .semibold)
         modePicker = NSPopUpButton()
-        modePicker.addItems(withTitles: ["Verbatim", "Polished"])
-        modePicker.selectItem(at: (UserDefaults.standard.string(forKey: "typingMode") ?? PolishingMode.polished.rawValue) == PolishingMode.polished.rawValue ? 1 : 0)
+        modePicker.addItems(withTitles: ["Basic", "Polished", "AI"])
+        modePicker.selectItem(at: TextTier.allCases.firstIndex(of: resolvedTextTier()) ?? 1)
         modePicker.target = self
         modePicker.action = #selector(modeChanged)
         modeExplanation = NSTextField(wrappingLabelWithString: "")
@@ -323,7 +370,11 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         polisherStatus.font = .systemFont(ofSize: 12)
         polisherStatus.textColor = .secondaryLabelColor
         polisherStatus.maximumNumberOfLines = 3
-        polisherSection = NSStackView(views: [polisherStatus])
+        appleIntelligenceCTAButton = NSButton(
+            title: "Turn On Apple Intelligence…", target: self, action: #selector(requestAppleIntelligenceAccess))
+        appleIntelligenceCTAButton.bezelStyle = .rounded
+        appleIntelligenceCTAButton.isHidden = true
+        polisherSection = NSStackView(views: [polisherStatus, appleIntelligenceCTAButton])
         polisherSection.orientation = .vertical
         polisherSection.alignment = .leading
         polisherSection.spacing = 8
@@ -331,10 +382,10 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
 
         let wordsTitle = NSTextField(labelWithString: "Custom words")
         wordsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-        let wordsHelp = NSTextField(wrappingLabelWithString: "One per line: names, product terms, jargon. Apple's on-device recognizer will prefer these spellings. Works in both modes.")
+        let wordsHelp = NSTextField(wrappingLabelWithString: "One per line: names, product terms, jargon. MacVoice corrects near-misses to these spellings in both modes; multi-word terms correct most reliably in Polished mode.")
         wordsHelp.font = .systemFont(ofSize: 11)
         wordsHelp.textColor = .secondaryLabelColor
-        wordsHelp.maximumNumberOfLines = 2
+        wordsHelp.maximumNumberOfLines = 3
         let (wordsEditor, wordsTextView) = makeTextEditor(
             UserDefaults.standard.string(forKey: Self.vocabularyWordsKey) ?? Self.defaultWordsText)
         customWordsTextView = wordsTextView
@@ -703,11 +754,6 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         return result + normalized
     }
 
-    private func brandImage(named name: String) -> NSImage? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }
-
     @objc private func toggleFromMenu() {
         toggleListening()
     }
@@ -888,6 +934,58 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         accessibilityStatusLabel.textColor = hasAccess ? .systemGreen : .systemOrange
     }
 
+    /// Shows the CTA only when AI is the chosen tier and only Apple
+    /// Intelligence being off is actually fixable from System Settings —
+    /// ineligible hardware or an unsupported language has no settings toggle
+    /// to open, so no button is shown for those.
+    private func updateAppleIntelligenceCTA(for tier: TextTier) {
+        guard appleIntelligenceCTAButton != nil else { return }
+        let showCTA = tier == .ai && Self.appleIntelligenceAvailability() == .notEnabled
+        appleIntelligenceCTAButton.isHidden = !showCTA
+        if !showCTA {
+            appleIntelligencePollTimer?.invalidate()
+            appleIntelligencePollTimer = nil
+        }
+    }
+
+    @objc private func requestAppleIntelligenceAccess() {
+        setStatus("Opening System Settings… Turn Apple Intelligence ON, then come back")
+        if let settingsURL = URL(string: "x-apple.systempreferences:com.apple.Settings.AppleIntelligence-Siri") {
+            NSWorkspace.shared.open(settingsURL)
+        }
+        startAppleIntelligencePolling()
+    }
+
+    /// There's no "await the grant" API for Apple Intelligence, so this
+    /// polls current availability the same way `startAccessibilityPolling()`
+    /// does for the Accessibility permission.
+    private func startAppleIntelligencePolling() {
+        appleIntelligencePollTimer?.invalidate()
+        let deadline = Date().addingTimeInterval(120)
+        appleIntelligencePollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                if Date() > deadline {
+                    timer.invalidate()
+                    self.appleIntelligencePollTimer = nil
+                    return
+                }
+                if Self.appleIntelligenceAvailability() == .available {
+                    timer.invalidate()
+                    self.appleIntelligencePollTimer = nil
+                    self.setStatus("Apple Intelligence is on! AI mode is now active.")
+                    self.updateModeUI()
+                    self.rebuildSessionWhenIdle()
+                    let soundEnabled = UserDefaults.standard.object(forKey: "soundFeedbackEnabled") == nil || UserDefaults.standard.bool(forKey: "soundFeedbackEnabled")
+                    if soundEnabled { NSSound(named: "Glass")?.play() }
+                }
+            }
+        }
+    }
+
     @objc private func toggleLaunchAtLogin(_ sender: NSButton) {
         do {
             if sender.state == .on {
@@ -916,17 +1014,18 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func modeChanged() {
-        let mode: PolishingMode = modePicker.indexOfSelectedItem == 1 ? .polished : .verbatim
-        UserDefaults.standard.set(mode.rawValue, forKey: "typingMode")
+        let tier = TextTier.allCases[modePicker.indexOfSelectedItem]
+        UserDefaults.standard.set(tier.rawValue, forKey: Self.textTierKey)
         updateModeUI()
         Task { @MainActor in
             await self.configureSession(locale: self.currentConfiguredLocale ?? Locale.current)
-            self.setStatus(mode == .polished ? "Polished mode selected" : "Verbatim mode selected")
+            self.setStatus("\(tier.displayName) mode selected")
         }
     }
 
     private func configureSession(locale: Locale = Locale.current) async {
-        let mode = PolishingMode(rawValue: UserDefaults.standard.string(forKey: "typingMode") ?? PolishingMode.polished.rawValue) ?? .polished
+        let tier = resolvedTextTier()
+        let mode = tier.polishingMode
         let vocabulary = storedVocabulary()
         let recognizer = AppleSpeechAnalyzerRecognizer(
             locale: locale,
@@ -939,16 +1038,29 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
             // instant mode sends up to 20 characters per key event.
             charactersPerEvent: Self.animatedTyping ? 1 : 20
         )
-        let polisher = NativeSwiftTranscriptPolisher(locale: locale, replacements: vocabulary.replacements)
+        let nativePolisher = NativeSwiftTranscriptPolisher(
+            locale: locale, replacements: vocabulary.replacements, vocabulary: vocabulary.words)
+        // AI only when actually chosen AND currently available; otherwise this
+        // dictation just runs Polished, silently and without the user doing
+        // anything — the whole reason a fallback tier exists.
+        let useAI = tier == .ai && Self.appleIntelligenceAvailability(for: locale) == .available
+        let polisher: any TranscriptPolisher = useAI
+            ? AppleIntelligenceTranscriptPolisher(native: nativePolisher, locale: locale)
+            : nativePolisher
         let session = VoiceTypingSession(
             audioCapture: AudioCapture(), recognizer: recognizer, typingEngine: engine,
-            polisher: polisher, polishingMode: mode
+            polisher: polisher, polishingMode: mode,
+            // An on-device LLM call costs far more than the native polisher's
+            // sub-millisecond pass; give it more queue room before falling
+            // back to raw verbatim typing for the rest of the session.
+            maxPendingPolishPhrases: useAI ? 48 : 16,
+            vocabularyCorrector: VocabularyCorrector(words: vocabulary.words, locale: locale)
         )
         self.recognizer = recognizer
         self.session = session
         self.currentConfiguredLocale = locale
         self.needsSessionRebuild = false
-        updatePolisherStatus()
+        updateModeUI()
         await session.setStateChangeHandler { [weak self] state in
             Task { @MainActor in self?.render(state) }
         }
@@ -959,22 +1071,44 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updatePolisherStatus() {
         guard polisherStatus != nil else { return }
-        polisherStatus.stringValue = "Polished mode is built in. Cleanup runs on your Mac in under a millisecond, with no AI model and no network."
+        let tier = resolvedTextTier()
+        guard tier == .ai else {
+            polisherStatus.stringValue = "Polished mode is built in. Cleanup runs on your Mac in under a millisecond, with no AI model and no network."
+            return
+        }
+        switch Self.appleIntelligenceAvailability() {
+        case .available:
+            polisherStatus.stringValue = "AI mode is on. Apple Intelligence further restyles each sentence on your Mac after Polished cleanup runs — entirely on-device, no network, no third-party model."
+        case .deviceNotEligible:
+            polisherStatus.stringValue = "Apple Intelligence isn't available on this Mac, so AI mode is running as Polished for now."
+        case .notEnabled:
+            polisherStatus.stringValue = "Apple Intelligence is off, so AI mode is running as Polished until you turn it on."
+        case .modelNotReady:
+            polisherStatus.stringValue = "Apple Intelligence's on-device model is still downloading, so AI mode is running as Polished until it's ready."
+        case .unsupportedLanguage:
+            polisherStatus.stringValue = "Apple Intelligence doesn't support this language yet, so AI mode is running as Polished for now."
+        }
     }
 
     private func updateModeUI() {
         guard modePicker != nil else { return }
-        let polished = modePicker.indexOfSelectedItem == 1
-        modeSummary?.stringValue = polished
-            ? "Selected: Polished (Default) · removes fillers, fixes capitalization, and follows spoken commands."
-            : "Selected: Verbatim · sends recognized words directly with minimal changes."
-        modeExplanation.stringValue = polished
-            ? "Removes fillers (um, uh), collapses stutters (\"the the\"), adds missing apostrophes, and capitalizes sentences. Say \"new line\", \"new paragraph\", \"bullet point\", \"comma\", \"question mark\", or end with \"period\". Say \"scratch that\" to remove the last sentence. In Terminal, only fillers are removed. Text is typed one sentence at a time."
-            : "Types recognized words live, as you speak, with no changes."
-        polisherSection.isHidden = !polished
+        let tier = resolvedTextTier()
+        switch tier {
+        case .basic:
+            modeSummary?.stringValue = "Selected: Basic · sends recognized words directly with minimal changes."
+            modeExplanation.stringValue = "Types recognized words live, as you speak, with no changes."
+        case .polished:
+            modeSummary?.stringValue = "Selected: Polished · removes fillers, fixes capitalization, and follows spoken commands."
+            modeExplanation.stringValue = "Removes fillers (um, uh), collapses stutters (\"the the\"), adds missing apostrophes, and capitalizes sentences. Say \"new line\", \"new paragraph\", \"bullet point\", \"comma\", \"question mark\", or end with \"period\". Say \"scratch that\" to remove the last sentence. In Terminal, only fillers are removed. Text is typed one sentence at a time."
+        case .ai:
+            modeSummary?.stringValue = "Selected: AI · Polished cleanup, then a further on-device Apple Intelligence rewrite."
+            modeExplanation.stringValue = "Everything Polished does, plus a further restyling pass from Apple Intelligence's on-device model — entirely on this Mac. Sentences may take a moment longer to appear than in Polished mode."
+        }
+        polisherSection.isHidden = tier == .basic
         polisherSection.setAccessibilityElement(true)
-        polisherSection.setAccessibilityLabel("Polished mode cleanup settings")
+        polisherSection.setAccessibilityLabel("\(tier.displayName) mode cleanup settings")
         updatePolisherStatus()
+        updateAppleIntelligenceCTA(for: tier)
     }
 
     @objc private func quit() {

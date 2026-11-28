@@ -16,7 +16,9 @@ struct PolishingTests {
     ]
 
     private func typedText(streaming: Bool) throws -> String {
-        var assembler = ProgressiveTranscriptAssembler(commitsVolatileWords: streaming)
+        // Commit each word as soon as the next starts, to exercise revisions
+        // of words that were already typed.
+        var assembler = ProgressiveTranscriptAssembler(commitsVolatileWords: streaming, volatileAgreement: 1)
         var reconciler = TranscriptReconciler()
         var typed = ""
         for (text, isFinal) in Self.session {
@@ -37,7 +39,7 @@ struct PolishingTests {
     }
 
     @Test func punctuationAttachesWhenOnlyLastWordWasStreamed() throws {
-        var assembler = ProgressiveTranscriptAssembler()
+        var assembler = ProgressiveTranscriptAssembler(volatileAgreement: 1)
         var reconciler = TranscriptReconciler()
         var typed = try reconciler.consume(assembler.receive(text: "hello world how", isFinal: false))
         typed += try reconciler.consume(assembler.receive(text: "Hello world.", isFinal: true))
@@ -58,6 +60,48 @@ struct PolishingTests {
                 currentConfirmed: confirmed, segmentBase: "", finalText: final)
             #expect(result.hasPrefix(confirmed), "\(result) must extend \(confirmed)")
         }
+    }
+
+    /// The recognizer revised words that were already typed: append only the
+    /// words that follow them, never the corrected word beside the typed one
+    /// and never skipping real words.
+    @Test func revisedFinalTextAppendsOnlyNewWords() {
+        let cases: [(String, String, String)] = [
+            ("I want two", "I want to go.", "I want two go."),
+            ("send it to the", "Send it to them and the team.", "send it to the and the team."),
+            ("the post gray", "The Postgres database is ready.", "the post gray database is ready."),
+            ("we store the tokens in reds", "We store the tokens in Redis and Postgres.", "we store the tokens in reds and Postgres."),
+            ("I went to store", "I went to the store and", "I went to store and"),
+            ("mac voice types", "MacVoice types directly into Xcode.", "mac voice types directly into Xcode."),
+        ]
+        for (confirmed, final, expected) in cases {
+            let result = ProgressiveTranscriptAssembler.reconcileFinalText(
+                currentConfirmed: confirmed, segmentBase: "", finalText: final)
+            #expect(result == expected)
+        }
+    }
+
+    /// A word is typed only once two consecutive volatile results agree on
+    /// it, so a word the recognizer revises at once is never typed.
+    @Test func volatileWordsWaitForAgreement() throws {
+        var assembler = ProgressiveTranscriptAssembler(volatileAgreement: 2)
+        var reconciler = TranscriptReconciler()
+        var typed = try reconciler.consume(assembler.receive(text: "fix the login but ", isFinal: false))
+        #expect(assembler.confirmedText == "", "a single volatile result commits nothing")
+        typed += try reconciler.consume(assembler.receive(text: "fix the login bug before ", isFinal: false))
+        #expect(assembler.confirmedText == "fix the login", "\"but\" was revised, so it is never typed")
+        typed += try reconciler.consume(assembler.receive(text: "fix the login bug before launch ", isFinal: false))
+        #expect(assembler.confirmedText == "fix the login bug before")
+        typed += try reconciler.consume(assembler.receive(text: "Fix the login bug before launch.", isFinal: true))
+        typed += try reconciler.consume(assembler.finalUpdate)
+        #expect(typed == "fix the login bug before launch.")
+    }
+
+    @Test func agreedWordsEndOnAWordBoundary() {
+        #expect(ProgressiveTranscriptAssembler.agreedWords("the login bug", "the login but") == "the login")
+        #expect(ProgressiveTranscriptAssembler.agreedWords("the login", "the login bug") == "the login")
+        #expect(ProgressiveTranscriptAssembler.agreedWords("pierl", "peer") == "")
+        #expect(ProgressiveTranscriptAssembler.agreedWords("a  b", "a  b") == "a  b")
     }
 
     @Test func segmentsAreJoinedWithOneSpace() {

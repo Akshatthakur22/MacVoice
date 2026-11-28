@@ -9,7 +9,8 @@ import NaturalLanguage
 /// ("the next line of code", "user id", "example.com", "really really").
 ///
 /// Pipeline (English-specific steps are skipped for other locales):
-/// 1. The user's replacements ("mac voice" → "MacVoice").
+/// 1. The user's replacements ("mac voice" → "MacVoice"), then near-misses
+///    of their custom words ("Kubernets" → "Kubernetes").
 /// 2. "Scratch that": drop the words before it, or the previous phrase.
 /// 3. Spoken commands: line breaks, paragraphs, bullets, and punctuation.
 /// 4. Word cleanup: fillers, stutters, the pronoun "I", missing apostrophes.
@@ -23,11 +24,15 @@ import NaturalLanguage
 public struct NativeSwiftTranscriptPolisher: TranscriptPolisher {
     public let locale: Locale
     public let replacements: [TextReplacement]
+    private let vocabularyCorrector: VocabularyCorrector
 
-    public init(locale: Locale = Locale.current, replacements: [TextReplacement] = []) {
+    /// - Parameter vocabulary: The user's custom words. Near-misses are
+    ///   rewritten to these spellings ("Kubernets" → "Kubernetes").
+    public init(locale: Locale = Locale.current, replacements: [TextReplacement] = [], vocabulary: [String] = []) {
         self.locale = locale
         // Longest phrases first so "mac voice app" wins over "mac voice".
         self.replacements = replacements.sorted { $0.spoken.count > $1.spoken.count }
+        self.vocabularyCorrector = VocabularyCorrector(words: vocabulary, locale: locale)
     }
 
     private var isEnglish: Bool {
@@ -50,6 +55,7 @@ public struct NativeSwiftTranscriptPolisher: TranscriptPolisher {
         }
 
         var text = Self.applyReplacements(replacements, to: transcript)
+        text = vocabularyCorrector.correct(text)
         var retractsPrevious = false
         if isEnglish, let scratch = SpokenCommands.applyScratch(to: text) {
             retractsPrevious = scratch.retractsPrevious

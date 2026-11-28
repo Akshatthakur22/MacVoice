@@ -77,7 +77,7 @@ struct ReliabilityTests {
             polisher: NativeSwiftTranscriptPolisher(locale: Locale(identifier: "en_US")), polishingMode: mode)
         try await session.start()
 
-        var assembler = ProgressiveTranscriptAssembler(commitsVolatileWords: mode == .verbatim)
+        var assembler = ProgressiveTranscriptAssembler(commitsVolatileWords: mode == .verbatim, volatileAgreement: 1)
         let script: [(String, Bool)] = [
             ("hey team", false), ("hey team the build is ", false), ("Hey team, the build is green.", true),
             ("can", false), ("can you send", false), ("can you send me the report ", false),
@@ -97,6 +97,28 @@ struct ReliabilityTests {
             ? "Hey team, the build is green. Can you send me the report? Thanks."
             : "hey team the build is green. can you send me the report? Thanks."
         #expect(output.text == expected)
+    }
+
+    /// Verbatim mode skips the polisher entirely, so custom vocabulary needs
+    /// its own path there; without it, "Kubernets" would reach TypingCore
+    /// unchanged (SpeechTranscriber ignores the recognizer's contextual
+    /// strings — see AppleSpeechAnalyzerRecognizer).
+    @Test func verbatimModeCorrectsNearMissesOfCustomVocabulary() async throws {
+        let recognizer = MockSpeechRecognizer()
+        let output = RecordingTypingOutput()
+        let session = VoiceTypingSession(
+            audioCapture: SilentAudioCapture(), recognizer: recognizer, typingEngine: output,
+            polishingMode: .verbatim,
+            vocabularyCorrector: VocabularyCorrector(words: ["Kubernetes"], locale: Locale(identifier: "en_US")))
+        try await session.start()
+
+        recognizer.send(.init(
+            hypothesis: "the kubernets cluster is ready.",
+            confirmedTranscript: "the kubernets cluster is ready.", isFinal: true, endsSegment: true))
+        try await Task.sleep(for: .milliseconds(20))
+
+        await session.stop()
+        #expect(output.text == "the Kubernetes cluster is ready.")
     }
 
     @Test func audioCaptureErrorsAreDescribed() {

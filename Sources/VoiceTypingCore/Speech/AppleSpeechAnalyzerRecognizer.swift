@@ -54,14 +54,20 @@ public final class AppleSpeechAnalyzerRecognizer: SpeechRecognizer {
     /// - Parameter streamsVolatileWords: Type completed words before the
     ///   recognizer finalizes a segment (live Verbatim typing). Pass false for
     ///   Polished mode to keep final punctuation exact.
-    /// - Parameter contextualStrings: The user's custom words. Apple's on-device
-    ///   recognizer prefers these spellings when the audio is close
-    ///   ("API" instead of "APA"). Nothing is sent off the Mac.
-    public init(locale: Locale, engine: Engine = .speech, streamsVolatileWords: Bool = true, contextualStrings: [String] = []) {
+    /// - Parameter contextualStrings: The user's custom words. Only the
+    ///   `.dictation` engine uses them; SpeechTranscriber ignores contextual
+    ///   strings (measured: identical output with and without them), so the
+    ///   Polished-mode `VocabularyCorrector` does that work. Nothing is sent
+    ///   off the Mac.
+    /// - Parameter volatileAgreement: Consecutive live results that must agree
+    ///   on a word before Verbatim types it (see `ProgressiveTranscriptAssembler`).
+    public init(locale: Locale, engine: Engine = .speech, streamsVolatileWords: Bool = true,
+                volatileAgreement: Int = 1, contextualStrings: [String] = []) {
         self.locale = locale
         self.engine = engine
         self.contextualStrings = contextualStrings
-        self.assembler = ProgressiveTranscriptAssembler(commitsVolatileWords: streamsVolatileWords)
+        self.assembler = ProgressiveTranscriptAssembler(
+            commitsVolatileWords: streamsVolatileWords, volatileAgreement: volatileAgreement)
     }
 
     // MARK: Engine-specific pieces
@@ -87,29 +93,33 @@ public final class AppleSpeechAnalyzerRecognizer: SpeechRecognizer {
             var preset = SpeechTranscriber.Preset.progressiveTranscription
             if engine == .speechFast { preset.reportingOptions.insert(.fastResults) }
             let transcriber = SpeechTranscriber(locale: locale, preset: preset)
-            return (transcriber, { Task { [weak self] in
-                do {
-                    for try await result in transcriber.results {
-                        self?.receive(text: String(result.text.characters), isFinal: result.isFinal)
+            return (transcriber, { [weak self] in
+                Task {
+                    do {
+                        for try await result in transcriber.results {
+                            self?.receive(text: String(result.text.characters), isFinal: result.isFinal)
+                        }
+                    } catch {
+                        self?.onError?(SpeechRecognizerError.inferenceFailed(error.localizedDescription))
                     }
-                } catch {
-                    self?.onError?(SpeechRecognizerError.inferenceFailed(error.localizedDescription))
                 }
-            } })
+            })
         case .dictation:
             var preset = DictationTranscriber.Preset.progressiveLongDictation
             preset.transcriptionOptions.insert(.punctuation)
             preset.reportingOptions.formUnion([.volatileResults, .frequentFinalization])
             let transcriber = DictationTranscriber(locale: locale, preset: preset)
-            return (transcriber, { Task { [weak self] in
-                do {
-                    for try await result in transcriber.results {
-                        self?.receive(text: String(result.text.characters), isFinal: result.isFinal)
+            return (transcriber, { [weak self] in
+                Task {
+                    do {
+                        for try await result in transcriber.results {
+                            self?.receive(text: String(result.text.characters), isFinal: result.isFinal)
+                        }
+                    } catch {
+                        self?.onError?(SpeechRecognizerError.inferenceFailed(error.localizedDescription))
                     }
-                } catch {
-                    self?.onError?(SpeechRecognizerError.inferenceFailed(error.localizedDescription))
                 }
-            } })
+            })
         }
     }
 

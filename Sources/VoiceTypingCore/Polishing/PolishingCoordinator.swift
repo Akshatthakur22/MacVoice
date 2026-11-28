@@ -7,6 +7,12 @@ public actor PolishingCoordinator {
     private let engine: any TypingOutput
     private let polisher: any TranscriptPolisher
     private let mode: PolishingMode
+    /// How many confirmed phrases may queue up behind a slow polisher before
+    /// the rest of the session is typed verbatim rather than silently
+    /// dropped. A model-backed polisher (seconds per phrase) needs a higher
+    /// value than the native one (sub-millisecond) to avoid tripping on
+    /// ordinary dictation pace.
+    private let maxPendingPhrases: Int
     private var buffer = PhraseBuffer()
     private var pending: [String] = []
     private var processing = false
@@ -27,10 +33,11 @@ public actor PolishingCoordinator {
     public var onTypingFailure: ((Error) -> Void)?
     public var onQueuePressure: (() -> Void)?
 
-    public init(engine: any TypingOutput, polisher: any TranscriptPolisher, mode: PolishingMode) {
+    public init(engine: any TypingOutput, polisher: any TranscriptPolisher, mode: PolishingMode, maxPendingPhrases: Int = 16) {
         self.engine = engine
         self.polisher = polisher
         self.mode = mode
+        self.maxPendingPhrases = maxPendingPhrases
     }
 
     public func begin(context: InsertionContext = .unknown) {
@@ -70,7 +77,7 @@ public actor PolishingCoordinator {
     private func enqueue(_ phrases: [String]) {
         guard !phrases.isEmpty else { return }
         pending.append(contentsOf: phrases)
-        if pending.count > 16 {
+        if pending.count > maxPendingPhrases {
             // Preserve every confirmed phrase and order. Stop accepting more
             // audio; queued phrases use originals if inference is falling behind.
             forceVerbatim = true

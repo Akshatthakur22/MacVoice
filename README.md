@@ -36,6 +36,7 @@ Unlike common dictation software that dumps transcribed text into your clipboard
 - ⌨️ **Simulated Hardware Typing:** Emits Quartz HID `.cghidEventTap` key-down/up pairs, so it works in web forms where paste is blocked by `onpaste="return false;"`. Password fields and other Secure Input contexts are intentionally not typed into.
 - 🚀 **Live Streaming (Verbatim mode):** Dispatches confirmed words progressively to the active text field while speaking. Polished mode types each sentence as soon as it is finalized.
 - 🪄 **In-Process Swift Polish (<1ms, no AI model):** Strips hesitations ("um", "uh") and stutters, restores apostrophes ("dont" → "don't"), capitalizes sentences while leaving URLs, decimals and words like "iPhone" intact, and follows spoken commands: "new line", "new paragraph", "bullet point", "comma", "question mark", "period".
+- 🤖 **Optional AI Mode (on-device Apple Intelligence):** A third tier that runs Polish cleanup first, then asks Apple's built-in on-device model for one more grammar/style pass — nothing downloaded or bundled by MacVoice, nothing sent anywhere. Detects automatically whether Apple Intelligence is on, off, or still downloading on your Mac, and falls back to Polish seamlessly when it isn't available.
 - 📖 **Custom Words & Replacements:** Teach Apple's on-device recognizer your names and jargon ("API", "Kubernetes"), and define "what I say => what to type" shortcuts. Say "scratch that" to remove the last sentence.
 - 🖥️ **Context-Aware:** Doesn't capitalize when you continue a sentence, and in Terminal only removes fillers, so commands stay runnable.
 - ␣ **Smart Spacing:** Reads only the character before your cursor (via Accessibility, never stored) so back-to-back dictations get a separating space.
@@ -60,6 +61,17 @@ Unlike common dictation software that dumps transcribed text into your clipboard
 | **Pricing** | **$9 USD One-Time** | Free with macOS | $144 / year subscription | $250 lifetime |
 
 ---
+
+## 📥 Installation
+
+```sh
+brew install --cask akshatthakur22/tap/mac-voice
+```
+
+Requires Apple Silicon and macOS 26+. MacVoice isn't signed with a paid Apple
+Developer ID yet, so it's distributed via this standalone tap rather than
+the official Homebrew Cask repo for now — see
+[doc/RELEASING.md](doc/RELEASING.md) for what that means in practice.
 
 ## 🛠 Building from Source
 

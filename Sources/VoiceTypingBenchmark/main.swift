@@ -13,7 +13,8 @@ import VoiceTypingCore
 // Usage:
 //   VoiceTypingBenchmark --audio-dir=DIR --sentences=FILE [--mode=polished|verbatim]
 //       [--engine=speech|speechFast|dictation] [--locale=en-US] [--words=FILE]
-//       [--gap=0.8] [--speed=1] [--label=NAME]
+//       [--gap=0.8] [--speed=1] [--agree=1] [--capture-tail=0.3]
+//       [--label=NAME]
 //
 // Prints one machine-readable "RESULT" line plus a human summary.
 
@@ -80,12 +81,14 @@ enum VoiceTypingBenchmark {
         }
 
         let recognizer = AppleSpeechAnalyzerRecognizer(
-            locale: locale, engine: engine, streamsVolatileWords: mode == .verbatim, contextualStrings: words)
+            locale: locale, engine: engine, streamsVolatileWords: mode == .verbatim,
+            volatileAgreement: Int(option("--agree", args) ?? "1") ?? 1, contextualStrings: words)
         let capture = FakeMicrophone()
         let keyboard = TimestampingKeyboard()
         let session = VoiceTypingSession(
             audioCapture: capture, recognizer: recognizer, typingEngine: keyboard,
-            polisher: NativeSwiftTranscriptPolisher(locale: locale), polishingMode: mode)
+            polisher: NativeSwiftTranscriptPolisher(locale: locale, vocabulary: words), polishingMode: mode,
+            captureTailSeconds: Double(option("--capture-tail", args) ?? "0.3") ?? 0.3)
 
         let startBegan = now()
         try await session.start()

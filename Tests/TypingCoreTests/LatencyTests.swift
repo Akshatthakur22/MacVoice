@@ -45,6 +45,33 @@ struct LatencyTests {
         #expect(try reconciler.consume(.init(hypothesis: "Done.", confirmedTranscript: "Done.", endsSegment: true)) == ".")
     }
 
+    // MARK: Chat-app detection for smart newline behavior
+
+    @Test func detectsNativeChatAppsByBundleIdentifier() {
+        for bundleID in ["com.tinyspeck.slackmacgap", "net.whatsapp.whatsapp", "com.hnc.discord",
+                         "com.facebook.messenger", "com.tencent.xinwechat", "com.viber.osx"] {
+            #expect(TypingEngine.isChatApp(bundleIdentifier: bundleID, windowTitle: nil))
+        }
+    }
+
+    @Test func detectsWebChatAndAiChatByBrowserWindowTitle() {
+        for title in ["Google Chat", "Direct Messages • Instagram", "LinkedIn Messaging | LinkedIn",
+                      "ChatGPT", "Claude", "Messenger"] {
+            #expect(TypingEngine.isChatApp(bundleIdentifier: "com.google.chrome", windowTitle: title))
+        }
+    }
+
+    @Test func browserTitleOnlyMattersInsideABrowser() {
+        // A non-browser app (e.g. an editor on "slack_bot.py") must not be
+        // reclassified as chat just because its window title has a keyword.
+        #expect(!TypingEngine.isChatApp(bundleIdentifier: "com.apple.dt.xcode", windowTitle: "slack_bot.py"))
+    }
+
+    @Test func ordinaryAppsAndSitesAreNotChat() {
+        #expect(!TypingEngine.isChatApp(bundleIdentifier: "com.apple.textedit", windowTitle: nil))
+        #expect(!TypingEngine.isChatApp(bundleIdentifier: "com.google.chrome", windowTitle: "Wikipedia"))
+    }
+
     @Test func polishedSentenceIsTypedWhenSegmentEnds() async {
         let output = RecordingOutput()
         let coordinator = PolishingCoordinator(

@@ -140,49 +140,77 @@ public final class TypingEngine: TypingOutput, @unchecked Sendable {
         }
     }
 
+    private static let chatBundleIdentifiers: Set<String> = [
+        "net.whatsapp.whatsapp",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "ru.keepcoder.telegram",
+        "com.tdesktop.telegram",
+        "com.apple.mobilesms",
+        "com.facebook.archon",
+        "com.facebook.messenger",
+        "org.whispersystems.signal-desktop",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.skype.skype",
+        "im.riot.app",
+        "com.tencent.xinwechat",
+        "jp.naver.line.mac",
+        "com.viber.osx",
+        "mattermost.desktop"
+    ]
+
+    // "message"/"chat" alone would also match some non-chat titles ("New
+    // Message - Gmail", a page about "Live Chat Support"). That is accepted
+    // on purpose: forcing Shift+Return there just inserts a newline, same as
+    // Return, in an ordinary field. Missing a real chat field is the costly
+    // direction — "new line" would submit half the dictation — so the list
+    // leans toward over-matching. Covers LinkedIn Messaging, Instagram Direct
+    // Messages, Google Chat, Facebook/Workplace Chat, and AI chat UIs
+    // (ChatGPT, Claude.ai, Gemini, Perplexity, Copilot) where Enter sends and
+    // Shift+Enter breaks the line, same as in a messaging app.
+    private static let chatKeywords = [
+        "slack", "whatsapp", "discord", "telegram", "messenger", "signal", "teams",
+        "chatgpt", "claude", "gemini", "perplexity", "copilot",
+        "message", "messaging", "chat"
+    ]
+
+    // Web chat detection (Slack, WhatsApp Web, ChatGPT…) only applies inside
+    // browsers; elsewhere a title like "slack_bot.py" must not change newline
+    // behavior.
+    private static let browserBundleIdentifiers: Set<String> = [
+        "com.apple.safari", "com.google.chrome", "com.google.chrome.canary", "org.mozilla.firefox",
+        "com.microsoft.edgemac", "com.brave.browser", "company.thebrowser.browser", "com.operasoftware.opera",
+        "com.vivaldi.vivaldi", "app.zen-browser.zen", "com.kagi.kagimacos"
+    ]
+
     public static var isFrontmostAppChat: Bool {
         guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
         let bundleID = frontmost.bundleIdentifier?.lowercased() ?? ""
-        let chatBundleIdentifiers: Set<String> = [
-            "net.whatsapp.whatsapp",
-            "com.tinyspeck.slackmacgap",
-            "com.hnc.discord",
-            "ru.keepcoder.telegram",
-            "com.tdesktop.telegram",
-            "com.apple.mobilesms",
-            "com.facebook.archon",
-            "org.whispersystems.signal-desktop",
-            "com.microsoft.teams",
-            "com.microsoft.teams2",
-            "com.skype.skype",
-            "im.riot.app"
-        ]
-        if chatBundleIdentifiers.contains(bundleID) { return true }
-        let chatKeywords = ["slack", "whatsapp", "discord", "telegram", "messenger", "signal", "teams"]
-        if chatKeywords.contains(where: { bundleID.contains($0) }) { return true }
+        let title = browserBundleIdentifiers.contains(bundleID) ? focusedWindowTitle(of: frontmost) : nil
+        return isChatApp(bundleIdentifier: bundleID, windowTitle: title)
+    }
 
-        // Web chat detection (Slack, WhatsApp Web…) only applies inside browsers;
-        // elsewhere a title like "slack_bot.py" must not change newline behavior.
-        let browserBundleIdentifiers: Set<String> = [
-            "com.apple.safari", "com.google.chrome", "com.google.chrome.canary", "org.mozilla.firefox",
-            "com.microsoft.edgemac", "com.brave.browser", "company.thebrowser.browser", "com.operasoftware.opera",
-            "com.vivaldi.vivaldi", "app.zen-browser.zen", "com.kagi.kagimacos"
-        ]
-        guard browserBundleIdentifiers.contains(bundleID) else { return false }
-        let appElement = AXUIElementCreateApplication(frontmost.processIdentifier)
+    /// Pure classification, separated from `isFrontmostAppChat` so it can run
+    /// against fixed inputs in tests instead of the live frontmost app.
+    static func isChatApp(bundleIdentifier: String?, windowTitle: String?) -> Bool {
+        let bundleID = bundleIdentifier?.lowercased() ?? ""
+        if chatBundleIdentifiers.contains(bundleID) { return true }
+        if chatKeywords.contains(where: { bundleID.contains($0) }) { return true }
+        guard browserBundleIdentifiers.contains(bundleID), let windowTitle else { return false }
+        let lowerTitle = windowTitle.lowercased()
+        return chatKeywords.contains(where: { lowerTitle.contains($0) })
+    }
+
+    private static func focusedWindowTitle(of app: NSRunningApplication) -> String? {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
         var windowValue: AnyObject?
-        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
-           let window = windowValue {
-            var titleValue: AnyObject?
-            if AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &titleValue) == .success,
-               let title = titleValue as? String {
-                let lowerTitle = title.lowercased()
-                if chatKeywords.contains(where: { lowerTitle.contains($0) }) {
-                    return true
-                }
-            }
-        }
-        return false
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
+              let window = windowValue else { return nil }
+        var titleValue: AnyObject?
+        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &titleValue) == .success
+        else { return nil }
+        return titleValue as? String
     }
 
     /// Queue a complete string. Completion reports how many event pairs were
