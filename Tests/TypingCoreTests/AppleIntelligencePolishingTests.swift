@@ -86,6 +86,20 @@ struct AppleIntelligencePolishingTests {
     }
 
     @available(macOS 26.0, *)
+    @Test func backendConversationalReplyFallsBackToNative() async throws {
+        // Reproduces a real failure found testing against the actual on-device
+        // model: "so yeah... maybe we could meet tomorrow" came back as "Sure,
+        // I'd be happy to meet tomorrow. What time would you like to meet?" -
+        // only ~1.2x the input's length, so length alone would have let it
+        // through. The phrase check is what catches this one.
+        let backend = FakeBackend(.succeeds("Sure, I'd be happy to meet tomorrow. What time would you like to meet?"))
+        let polisher = makePolisher(backend: backend)
+        let result = try await polisher.polishPhrase(
+            "so yeah um i was thinking maybe we could like meet tomorrow", context: PolishContext())
+        #expect(result.text == "So yeah I was thinking maybe we could like meet tomorrow")
+    }
+
+    @available(macOS 26.0, *)
     @Test func backendGarbageOutputFallsBackToNative() async throws {
         // Wildly different length from a short input looks like a hallucinated answer, not a rewrite.
         let backend = FakeBackend(.succeeds(String(repeating: "x", count: 500)))

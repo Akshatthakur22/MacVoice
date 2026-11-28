@@ -54,10 +54,22 @@ jobs:
   # doc/RELEASING.md.
   bump-homebrew-tap:
     needs: build-and-release
-    if: ${{ secrets.TAP_REPO_TOKEN != '' }}
     runs-on: ubuntu-latest
     steps:
+      # `secrets` isn't a valid context in ANY `if:` (job- or step-level) -
+      # confirmed with actionlint; the only allowed contexts there are env,
+      # github, inputs, job, matrix, needs, runner, steps, strategy, vars.
+      # So the secret is materialized into a step output here (env: can
+      # reference secrets freely), and every later step branches on that
+      # output instead of the secret directly.
+      - name: Check for tap token
+        id: gate
+        env:
+          TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: echo "has_token=$([ -n "$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Checkout homebrew-tap
+        if: steps.gate.outputs.has_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: Akshatthakur22/homebrew-tap
@@ -65,6 +77,7 @@ jobs:
           path: homebrew-tap
 
       - name: Bump version and sha256 in the cask
+        if: steps.gate.outputs.has_token == 'true'
         run: |
           cd homebrew-tap
           VERSION="${{ needs.build-and-release.outputs.version }}"
@@ -74,6 +87,7 @@ jobs:
           sed -i -E "s/sha256 \"[^\"]*\"/sha256 \"$SHA256\"/" Casks/mac-voice.rb
 
       - name: Commit and push
+        if: steps.gate.outputs.has_token == 'true'
         run: |
           cd homebrew-tap
           git config user.name "macvoice-release-bot"
@@ -85,3 +99,7 @@ jobs:
           fi
           git commit -m "mac-voice ${{ needs.build-and-release.outputs.version }}"
           git push
+
+      - name: Note why this was skipped
+        if: steps.gate.outputs.has_token != 'true'
+        run: echo "TAP_REPO_TOKEN secret not set - skipping tap bump. See doc/RELEASING.md checklist. Bump it by hand with scripts/bump_cask.sh."

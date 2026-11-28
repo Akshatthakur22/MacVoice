@@ -160,6 +160,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
         buildControlWindow()
         registerSleepWakeNotifications()
+        showControlWindowOnFirstLaunch()
         Task { @MainActor in
             await self.configureSession()
             // Proactively warm up and verify speech assets in background so dictation is instant
@@ -650,6 +651,22 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     private func showControlWindow() {
         NSApplication.shared.activate(ignoringOtherApps: true)
         controlWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// MacVoice is `LSUIElement` (menu-bar only, no Dock icon): on every
+    /// launch after the first, that's deliberate - a silent background
+    /// utility. But on the very first-ever launch, that silence means a
+    /// brand-new user sees literally nothing happen except one more small
+    /// icon appearing among however many others are already in their menu
+    /// bar - easy to miss entirely, and nothing tells them the shortcut,
+    /// walks them through permissions, or confirms the install worked. So
+    /// this one case gets an explicit window, exactly once.
+    private static let hasLaunchedBeforeKey = "hasLaunchedBefore"
+    private func showControlWindowOnFirstLaunch() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.hasLaunchedBeforeKey) else { return }
+        defaults.set(true, forKey: Self.hasLaunchedBeforeKey)
+        showControlWindow()
     }
 
     @objc private func beginShortcutRecording() {

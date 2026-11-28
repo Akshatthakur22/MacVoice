@@ -66,6 +66,11 @@ strip -x "$APP_BUNDLE/Contents/MacOS/VoiceTypingApp"
 # shipped bundle's version matches the git tag; never edit the tracked file.
 cp "$REPO_ROOT/Resources/VoiceTypingApp-Info.plist" "$PATCHED_INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PATCHED_INFO_PLIST"
+# Keep CFBundleVersion in step too - left alone it stays frozen at whatever
+# was last committed (currently "7"), identical across every future release
+# regardless of actual version, which is confusing for anything that reads
+# it (crash reports, `mdls`, support requests).
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PATCHED_INFO_PLIST"
 cp "$PATCHED_INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 cp "$REPO_ROOT/Brand/Exports/MacVoice.icns" "$APP_BUNDLE/Contents/Resources/MacVoice.icns"
 cp "$REPO_ROOT/Brand/Exports/macvoice-menubar-36.png" "$APP_BUNDLE/Contents/Resources/MacVoiceMenuBar.png"
