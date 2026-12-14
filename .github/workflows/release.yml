@@ -18,7 +18,7 @@ jobs:
     # https://github.com/actions/runner-images for current availability.
     # The "Show toolchain" step below will tell you immediately if this is
     # wrong (the build step will fail with a missing-SDK error).
-    runs-on: macos-15
+    runs-on: macos-26
     outputs:
       version: ${{ steps.release.outputs.VERSION }}
       sha256: ${{ steps.release.outputs.SHA256 }}
