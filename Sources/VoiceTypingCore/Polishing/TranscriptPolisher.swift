@@ -30,9 +30,17 @@ public struct PolishedPhrase: Sendable, Equatable {
 /// A replaceable asynchronous transcript-cleanup backend.
 public protocol TranscriptPolisher: Sendable {
     func polishPhrase(_ transcript: String, context: PolishContext) async throws -> PolishedPhrase
+    /// A rewrite of a whole finished dictation, or nil to keep it as is.
+    /// Only called when the dictation is typed on release.
+    func rewriteDictation(_ text: String, context: PolishContext) async -> String?
+    /// Called when a dictation that will be rewritten starts, so slow setup overlaps speech.
+    func prewarm()
 }
 
 public extension TranscriptPolisher {
+    func rewriteDictation(_ text: String, context: PolishContext) async -> String? { nil }
+    func prewarm() {}
+
     func polish(_ transcript: String) async throws -> String {
         try await polishPhrase(transcript, context: PolishContext()).text
     }

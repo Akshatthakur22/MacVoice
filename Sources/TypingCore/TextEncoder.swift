@@ -74,9 +74,9 @@ enum TextEncoder {
         to body: (InputAction) throws -> Void
     ) rethrows {
         switch behavior {
-        case .enter, .smartChatAware, .newline: try body(.keyCode(36)) // Physical Return Key
+        case .enter, .newline: try body(.keyCode(36)) // Physical Return Key
         case .shiftEnter: try body(.shiftEnter) // Shift + Return Key
-        case .omit: break
+        case .omit, .paste: break // .paste never reaches here: line breaks are pasted
         }
     }
 }

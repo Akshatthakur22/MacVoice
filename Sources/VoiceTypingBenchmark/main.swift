@@ -11,7 +11,7 @@ import VoiceTypingCore
 // downloaded; Apple speech assets must already be installed.
 //
 // Usage:
-//   VoiceTypingBenchmark --audio-dir=DIR --sentences=FILE [--mode=polished|verbatim]
+//   VoiceTypingBenchmark --audio-dir=DIR --sentences=FILE [--mode=polished|verbatim|ai]
 //       [--engine=speech|speechFast|dictation] [--locale=en-US] [--words=FILE]
 //       [--gap=0.8] [--speed=1] [--agree=1] [--capture-tail=0.3]
 //       [--label=NAME]
@@ -36,7 +36,9 @@ enum VoiceTypingBenchmark {
         guard let audioDir = option("--audio-dir", args), let sentencesPath = option("--sentences", args) else {
             throw BenchmarkError.usage
         }
-        let mode = PolishingMode(rawValue: option("--mode", args) ?? "polished") ?? .polished
+        // "ai" is Polished plus the whole-dictation rewrite on release, as in the app.
+        let ai = option("--mode", args) == "ai"
+        let mode = ai ? .polished : PolishingMode(rawValue: option("--mode", args) ?? "polished") ?? .polished
         let engine = AppleSpeechAnalyzerRecognizer.Engine(rawValue: option("--engine", args) ?? "speech") ?? .speech
         let locale = Locale(identifier: option("--locale", args) ?? "en-US")
         let gap = Double(option("--gap", args) ?? "0.8") ?? 0.8
@@ -87,7 +89,10 @@ enum VoiceTypingBenchmark {
         let keyboard = TimestampingKeyboard()
         let session = VoiceTypingSession(
             audioCapture: capture, recognizer: recognizer, typingEngine: keyboard,
-            polisher: NativeSwiftTranscriptPolisher(locale: locale, vocabulary: words), polishingMode: mode,
+            polisher: ai
+                ? AppleIntelligenceTranscriptPolisher(native: NativeSwiftTranscriptPolisher(locale: locale, vocabulary: words), locale: locale)
+                : NativeSwiftTranscriptPolisher(locale: locale, vocabulary: words),
+            polishingMode: mode, typesOnFinish: ai,
             captureTailSeconds: Double(option("--capture-tail", args) ?? "0.3") ?? 0.3)
 
         let startBegan = now()
@@ -326,7 +331,7 @@ private enum BenchmarkError: Error, LocalizedError {
     case mismatch(Int, Int)
     var errorDescription: String? {
         switch self {
-        case .usage: "Usage: VoiceTypingBenchmark --audio-dir=DIR --sentences=FILE [--mode=polished|verbatim] [--locale=en-US] [--words=FILE] [--gap=0.8] [--speed=1]"
+        case .usage: "Usage: VoiceTypingBenchmark --audio-dir=DIR --sentences=FILE [--mode=polished|verbatim|ai] [--locale=en-US] [--words=FILE] [--gap=0.8] [--speed=1]"
         case .unsupportedOS: "VoiceTypingBenchmark requires macOS 26 or newer."
         case .audio: "Could not read or convert benchmark audio."
         case .mismatch(let files, let sentences): "Found \(files) WAV files for \(sentences) sentences."

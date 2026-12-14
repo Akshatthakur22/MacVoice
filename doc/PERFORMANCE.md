@@ -37,12 +37,17 @@ expressions and word lists only, with no model or worker process. Cleanup cost i
 negligible next to recognition and typing; it does not measure destination
 typing latency.
 
-AI mode runs that same native pass first, then an additional on-device
-Apple Intelligence rewrite (`AppleIntelligenceTranscriptPolisher`, via the
-`FoundationModels` framework) with a 3-second timeout per phrase. This cost is
-not negligible and has not been measured on real hardware; expect each
-sentence to lag speech by up to low single-digit seconds, well above
-Polished mode's sub-millisecond figure. `PolishingCoordinator`'s pending-phrase
-backpressure threshold is raised (16 → 48) when this tier is active so normal
-dictation pace doesn't trip the verbatim fallback; that number is a starting
-point, not a measured one.
+AI mode runs that same native pass per phrase, types nothing while listening,
+and has Apple Intelligence's on-device model (`FoundationModels`) rewrite the
+dictation in chunks of a few sentences. Finished chunks are rewritten in the
+background during speech, so on release only the last chunk waits.
+Measured on an M-series Mac, macOS 26.7, `VoiceTypingBenchmark --mode=ai`
+(Indian-English voice, release right after speech):
+
+| Release → text typed | Polished | AI |
+|---|---|---|
+| One sentence | 0.42s | 0.78–0.83s |
+| ~1 minute of speech | 0.51s | 1.51–1.54s |
+
+Rewrite quality is measured by `PolishBenchmark` (Benchmarks/polish.tsv)
+against the real model; see that file's header for the categories.

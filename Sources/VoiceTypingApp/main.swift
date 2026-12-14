@@ -64,6 +64,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     /// en_US model), so compare against this to decide whether to rebuild.
     private var preparedForSystemLocaleID: String?
     private let sessionStartCoordinator = SessionStartCoordinator()
+    private let updater = UpdateChecker()
     private var recognizer: AppleSpeechAnalyzerRecognizer?
     private var previousState: VoiceTypingState = .idle
     private var accessibilityPollTimer: Timer?
@@ -162,6 +163,9 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         buildControlWindow()
         registerSleepWakeNotifications()
         showControlWindowOnFirstLaunch()
+        updater.isBusy = { [weak self] in self.map { $0.previousState != .idle && !$0.isFailedState } ?? false }
+        updater.onStatus = { [weak self] in self?.setStatus($0) }
+        updater.start()
         Task { @MainActor in
             await self.configureSession()
             // Proactively warm up and verify speech assets in background so dictation is instant
@@ -180,7 +184,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         do {
             try shortcut.start(onPress: onShortcut)
             self.shortcut = shortcut
-            setStatus("Idle · \(Locale.current.identifier) · shortcut ready")
+            setStatus("Ready · press \(shortcutDisplay) to dictate")
         } catch {
             guard savedShortcut != nil else {
                 setStatus("Shortcut unavailable: \(error.localizedDescription)")
@@ -252,7 +256,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         rebuildSessionWhenIdle()
         Task { @MainActor in
             if await self.session?.state == .idle {
-                self.setStatus("Idle · \(Locale.current.identifier) · shortcut ready")
+                self.setStatus("Ready · press \(shortcutDisplay) to dictate")
             }
         }
     }
@@ -290,6 +294,11 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         permission.image = Self.menuSymbol("lock.shield")
         menu.addItem(permission)
 
+        let update = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        update.target = self
+        update.image = Self.menuSymbol("arrow.down.circle")
+        menu.addItem(update)
+
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit MacVoice", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
@@ -304,74 +313,48 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         let icon = NSImageView(image: iconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.setAccessibilityLabel("MacVoice app icon")
-        icon.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        let title = NSTextField(labelWithString: "MacVoice")
-        title.font = .boldSystemFont(ofSize: 21)
-        let subtitle = NSTextField(labelWithString: "Speak naturally. Text appears in your active app.")
-        subtitle.font = .systemFont(ofSize: 13)
-        subtitle.textColor = .secondaryLabelColor
-        let heading = NSStackView(views: [icon, title, subtitle])
-        heading.orientation = .horizontal
-        heading.alignment = .centerY
-        heading.spacing = 10
+        icon.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        let title = Self.label("MacVoice", .title)
+        let subtitle = Self.label("Speak, and the text appears in your active app", .body)
+        let heading = Self.row([icon, title, subtitle])
 
         statusSymbol = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Dictation status")!)
-        statusSymbol.symbolConfiguration = .init(pointSize: 9, weight: .bold)
+        statusSymbol.symbolConfiguration = .init(pointSize: 8, weight: .regular)
         statusSymbol.contentTintColor = .tertiaryLabelColor
-        windowStatus = NSTextField(wrappingLabelWithString: "Idle")
-        windowStatus.font = .systemFont(ofSize: 14, weight: .medium)
+        windowStatus = Self.label("Idle", .body)
+        windowStatus.textColor = .labelColor
         windowStatus.maximumNumberOfLines = 3
-        let statusRow = NSStackView(views: [statusSymbol, windowStatus])
-        statusRow.orientation = .horizontal
-        statusRow.alignment = .centerY
-        statusRow.spacing = 8
+        let statusRow = Self.row([statusSymbol, windowStatus])
 
         startButton = NSButton(title: "Start Dictation", target: self, action: #selector(toggleFromMenu))
         startButton.bezelStyle = .rounded
         startButton.keyEquivalent = "\r"
         startButton.controlSize = .large
 
-        let modeSummary = NSTextField(labelWithString: "")
-        modeSummary.font = .systemFont(ofSize: 13)
-        modeSummary.textColor = .secondaryLabelColor
-        modeSummary.maximumNumberOfLines = 2
+        let modeSummary = Self.label("", .body)
         self.modeSummary = modeSummary
 
         shortcutHomeButton = NSButton(title: "Shortcut: \(shortcutDisplay)  ·  Change…", target: self, action: #selector(showShortcutTab))
         shortcutHomeButton.bezelStyle = .inline
         shortcutHomeButton.setAccessibilityLabel("Current dictation shortcut \(shortcutDisplay). Open shortcut settings.")
-        let dictateHelp = NSTextField(wrappingLabelWithString: "Click any text field in any app, press your shortcut, and speak. Text streams live to your cursor.")
-        dictateHelp.font = .systemFont(ofSize: 12)
-        dictateHelp.textColor = .secondaryLabelColor
-        dictateHelp.maximumNumberOfLines = 3
+        let dictateHelp = Self.label("Click any text field in any app, press your shortcut, and speak.", .body)
 
-        let testSandboxLabel = NSTextField(labelWithString: "Try it now in this test box:")
-        testSandboxLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        testSandboxLabel.textColor = .secondaryLabelColor
-
+        let testSandboxLabel = Self.label("Try it here", .title)
         let testSandbox = NSTextField()
-        testSandbox.placeholderString = "Click here, press \(shortcutDisplay), and speak to test…"
+        testSandbox.placeholderString = "Click here, press \(shortcutDisplay), and speak"
         testSandbox.font = .systemFont(ofSize: 13)
-        testSandbox.widthAnchor.constraint(equalToConstant: 450).isActive = true
 
         let dictatePage = makePage([statusRow, startButton, modeSummary, shortcutHomeButton, dictateHelp, testSandboxLabel, testSandbox])
 
-        let modeTitle = NSTextField(labelWithString: "Choose how MacVoice handles recognized speech")
-        modeTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        let modeTitle = Self.label("How MacVoice handles what you say", .title)
         modePicker = NSPopUpButton()
         modePicker.addItems(withTitles: ["Basic", "Polished", "AI"])
         modePicker.selectItem(at: TextTier.allCases.firstIndex(of: resolvedTextTier()) ?? 1)
         modePicker.target = self
         modePicker.action = #selector(modeChanged)
-        modeExplanation = NSTextField(wrappingLabelWithString: "")
-        modeExplanation.font = .systemFont(ofSize: 13)
-        modeExplanation.textColor = .secondaryLabelColor
-        modeExplanation.maximumNumberOfLines = 4
-        polisherStatus = NSTextField(wrappingLabelWithString: "")
-        polisherStatus.font = .systemFont(ofSize: 12)
-        polisherStatus.textColor = .secondaryLabelColor
-        polisherStatus.maximumNumberOfLines = 3
+        modeExplanation = Self.label("", .body)
+        polisherStatus = Self.label("", .help)
         appleIntelligenceCTAButton = NSButton(
             title: "Turn On Apple Intelligence…", target: self, action: #selector(requestAppleIntelligenceAccess))
         appleIntelligenceCTAButton.bezelStyle = .rounded
@@ -381,43 +364,27 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         polisherSection.alignment = .leading
         polisherSection.spacing = 8
         let modesPage = makePage([modeTitle, modePicker, modeExplanation, polisherSection])
+        polisherStatus.widthAnchor.constraint(equalTo: polisherSection.widthAnchor).isActive = true
+        polisherSection.widthAnchor.constraint(equalTo: modeExplanation.widthAnchor).isActive = true
 
-        let wordsTitle = NSTextField(labelWithString: "Custom words")
-        wordsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-        let wordsHelp = NSTextField(wrappingLabelWithString: "One per line: names, product terms, jargon. MacVoice corrects near-misses to these spellings in both modes; multi-word terms correct most reliably in Polished mode.")
-        wordsHelp.font = .systemFont(ofSize: 11)
-        wordsHelp.textColor = .secondaryLabelColor
-        wordsHelp.maximumNumberOfLines = 3
+        let wordsTitle = Self.label("Custom words", .title)
+        let wordsHelp = Self.label("One per line: names, product terms, jargon. MacVoice corrects near-misses to these spellings in every mode; multi-word terms work best in Polished and AI.", .help)
         let (wordsEditor, wordsTextView) = makeTextEditor(
             UserDefaults.standard.string(forKey: Self.vocabularyWordsKey) ?? Self.defaultWordsText)
         customWordsTextView = wordsTextView
-        let replacementsTitle = NSTextField(labelWithString: "Replacements")
-        replacementsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-        let replacementsHelp = NSTextField(wrappingLabelWithString: "One per line: what you say => what to type. Whole words, any capitalization. Polished mode only. Use \\n for a line break.")
-        replacementsHelp.font = .systemFont(ofSize: 11)
-        replacementsHelp.textColor = .secondaryLabelColor
-        replacementsHelp.maximumNumberOfLines = 2
+        let replacementsTitle = Self.label("Replacements", .title)
+        let replacementsHelp = Self.label("One per line: what you say => what to type. Whole words, any capitalization, in Polished and AI. Use \\n for a line break.", .help)
         let (replacementsEditor, replacementsView) = makeTextEditor(
             UserDefaults.standard.string(forKey: Self.vocabularyReplacementsKey) ?? Self.defaultReplacementsText)
         replacementsTextView = replacementsView
         let saveWords = NSButton(title: "Save Words", target: self, action: #selector(saveVocabulary))
         saveWords.bezelStyle = .rounded
-        vocabularyStatus = NSTextField(wrappingLabelWithString: "")
-        vocabularyStatus.font = .systemFont(ofSize: 11)
-        vocabularyStatus.textColor = .secondaryLabelColor
-        vocabularyStatus.maximumNumberOfLines = 2
-        let saveRow = NSStackView(views: [saveWords, vocabularyStatus])
-        saveRow.orientation = .horizontal
-        saveRow.alignment = .centerY
-        saveRow.spacing = 10
-        let wordsPage = makePage([wordsTitle, wordsHelp, wordsEditor, replacementsTitle, replacementsHelp, replacementsEditor, saveRow], spacing: 7)
+        vocabularyStatus = Self.label("", .help)
+        let wordsPage = makePage([wordsTitle, wordsHelp, wordsEditor, replacementsTitle, replacementsHelp, replacementsEditor,
+                                  Self.row([saveWords, vocabularyStatus])])
 
-        let shortcutTitle = NSTextField(labelWithString: "Global dictation shortcut")
-        shortcutTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        shortcutSummary = NSTextField(wrappingLabelWithString: "Press this shortcut from any app to start or stop dictation.")
-        shortcutSummary.font = .systemFont(ofSize: 13)
-        shortcutSummary.textColor = .secondaryLabelColor
-        shortcutSummary.maximumNumberOfLines = 3
+        let shortcutTitle = Self.label("Dictation shortcut", .title)
+        shortcutSummary = Self.label("", .body)
         shortcutCaptureButton = ShortcutCaptureButton(title: shortcutDisplay, target: self, action: #selector(beginShortcutRecording))
         shortcutCaptureButton.bezelStyle = .rounded
         shortcutCaptureButton.controlSize = .large
@@ -428,18 +395,11 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         shortcutCaptureButton.onCancelled = { [weak self] in self?.cancelShortcutRecording() }
         let resetShortcut = NSButton(title: "Restore Default", target: self, action: #selector(resetShortcut))
         resetShortcut.bezelStyle = .rounded
-        let shortcutActions = NSStackView(views: [shortcutCaptureButton, resetShortcut])
-        shortcutActions.orientation = .horizontal
-        shortcutActions.alignment = .centerY
-        shortcutActions.spacing = 8
-        let shortcutTip = NSTextField(wrappingLabelWithString: "Choose a key combination that includes Control, Option, or Command. If another app already uses it, MacVoice keeps your current shortcut. Press Escape while recording to cancel.")
-        shortcutTip.font = .systemFont(ofSize: 12)
-        shortcutTip.textColor = .secondaryLabelColor
-        shortcutTip.maximumNumberOfLines = 4
-        let shortcutPage = makePage([shortcutTitle, shortcutSummary, shortcutActions, shortcutTip])
+        let shortcutTip = Self.label("Use a combination with Control, Option, or Command. If another app already uses it, MacVoice keeps your current shortcut. Press Escape while recording to cancel.", .help)
+        let shortcutPage = makePage([shortcutTitle, shortcutSummary, Self.row([shortcutCaptureButton, resetShortcut]), shortcutTip])
+        updateShortcutUI()
 
-        let appearanceLabel = NSTextField(labelWithString: "Appearance")
-        appearanceLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        let appearanceLabel = Self.label("Appearance", .title)
         let appearancePicker = NSPopUpButton()
         appearancePicker.addItems(withTitles: ["System", "Light", "Dark"])
         let savedAppearance = UserDefaults.standard.string(forKey: "appearance") ?? "system"
@@ -447,54 +407,34 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         appearancePicker.target = self
         appearancePicker.action = #selector(appearanceChanged(_:))
 
-        let generalTitle = NSTextField(labelWithString: "General Preferences")
-        generalTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-
-        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "Launch MacVoice at login", target: self, action: #selector(toggleLaunchAtLogin(_:)))
+        let optionsTitle = Self.label("Options", .title)
+        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "Open MacVoice at login", target: self, action: #selector(toggleLaunchAtLogin(_:)))
         launchAtLoginCheckbox.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
-
-        soundFeedbackCheckbox = NSButton(checkboxWithTitle: "Play sound cues on start & stop", target: self, action: #selector(toggleSoundFeedback(_:)))
-        let soundPref = UserDefaults.standard.object(forKey: "soundFeedbackEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "soundFeedbackEnabled")
-        soundFeedbackCheckbox.state = soundPref ? .on : .off
-
-        compatibilityTypingCheckbox = NSButton(checkboxWithTitle: "Animated typing (letter by letter). Turn off to insert text instantly.", target: self, action: #selector(toggleCompatibilityTyping(_:)))
+        soundFeedbackCheckbox = NSButton(checkboxWithTitle: "Play a sound when dictation starts and stops", target: self, action: #selector(toggleSoundFeedback(_:)))
+        soundFeedbackCheckbox.state = Self.soundFeedbackEnabled ? .on : .off
+        compatibilityTypingCheckbox = NSButton(checkboxWithTitle: "Type letter by letter (off: insert text instantly)", target: self, action: #selector(toggleCompatibilityTyping(_:)))
         compatibilityTypingCheckbox.state = Self.animatedTyping ? .on : .off
+        let updatesCheckbox = NSButton(checkboxWithTitle: "Check for updates once a day", target: self, action: #selector(toggleUpdateChecks(_:)))
+        updatesCheckbox.state = UpdateChecker.isEnabled ? .on : .off
 
-        let permissionsTitle = NSTextField(labelWithString: "Permissions & Setup")
-        permissionsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-        let accessHelp = NSTextField(wrappingLabelWithString: "Microphone access lets MacVoice hear you. Accessibility allows keyboard events to reach the active app. Live polling detects permissions immediately when toggled in System Settings.")
-        accessHelp.font = .systemFont(ofSize: 12)
-        accessHelp.textColor = .secondaryLabelColor
-        accessHelp.maximumNumberOfLines = 3
-
-        accessibilityStatusLabel = NSTextField(wrappingLabelWithString: "")
-        accessibilityStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        let permissionsTitle = Self.label("Permissions", .title)
+        let accessHelp = Self.label("MacVoice needs the microphone to hear you, and Accessibility to type into other apps.", .help)
+        accessibilityStatusLabel = Self.label("", .body)
         updateAccessibilityStatusUI()
-
-        let permissionsButtons = NSStackView(views: [
-            NSButton(title: "Microphone Access…", target: self, action: #selector(requestMicrophoneAccess)),
-            NSButton(title: "Accessibility Settings…", target: self, action: #selector(requestTypingAccess))
-        ])
-        permissionsButtons.orientation = .horizontal
-        permissionsButtons.spacing = 10
-
-        let settingsPage = makePage([
+        let generalPage = makePage([
             appearanceLabel, appearancePicker,
-            generalTitle, launchAtLoginCheckbox, soundFeedbackCheckbox, compatibilityTypingCheckbox,
-            permissionsTitle, accessHelp, accessibilityStatusLabel, permissionsButtons
+            optionsTitle, launchAtLoginCheckbox, soundFeedbackCheckbox, compatibilityTypingCheckbox, updatesCheckbox,
+            permissionsTitle, accessHelp, accessibilityStatusLabel,
+            Self.row([NSButton(title: "Microphone Access…", target: self, action: #selector(requestMicrophoneAccess)),
+                      NSButton(title: "Accessibility Settings…", target: self, action: #selector(requestTypingAccess))])
         ])
 
-        let aboutTitle = NSTextField(labelWithString: "Speak. Type. Done.")
-        aboutTitle.font = .systemFont(ofSize: 17, weight: .semibold)
-        let aboutText = NSTextField(wrappingLabelWithString: "MacVoice is a local-first voice typing utility. Audio is processed completely on-device in memory during dictation. Verbatim sends confirmed recognition directly to TypingCore. Polished uses high-performance native Swift cleanup. MacVoice never sends your audio to cloud servers and never stores transcript histories.\n\nRequires macOS 26 or later.")
-        aboutText.font = .systemFont(ofSize: 13)
-        aboutText.textColor = .secondaryLabelColor
-        aboutText.maximumNumberOfLines = 12
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Development build"
-        let versionLabel = NSTextField(labelWithString: "Version \(version) · Locale \(Locale.current.identifier)")
-        versionLabel.font = .systemFont(ofSize: 11)
-        versionLabel.textColor = .tertiaryLabelColor
-        let aboutPage = makePage([aboutTitle, aboutText, versionLabel])
+        let aboutPage = makePage([
+            Self.label("About MacVoice", .title),
+            Self.label("MacVoice is a local-first voice typing utility. Audio is processed on this Mac, in memory, during dictation. Basic types recognized words as you speak, Polished cleans them up as you speak, and AI rewrites the dictation with Apple Intelligence on this Mac when you release the shortcut.\n\nMacVoice never sends your audio or text anywhere and never stores transcripts. Its only network request is the daily update check, which asks GitHub for the latest version number.\n\nRequires macOS 26 or later.", .body),
+            Self.label("Version \(version) · Speech language \(Locale.current.identifier)", .help)
+        ])
 
         let tabs = NSTabView(frame: .zero)
         tabs.tabViewType = .topTabsBezelBorder
@@ -503,7 +443,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
             ("modes", "Modes", modesPage),
             ("words", "Words", wordsPage),
             ("shortcut", "Shortcut", shortcutPage),
-            ("settings", "Settings", settingsPage),
+            ("settings", "General", generalPage),
             ("about", "About", aboutPage)
         ] {
             let item = NSTabViewItem(identifier: identifier)
@@ -516,32 +456,16 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         let root = NSStackView(views: [heading, tabs])
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 18
+        root.spacing = 16
         root.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 590))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 620))
         content.addSubview(root)
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 22),
-            root.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
-            tabs.widthAnchor.constraint(equalToConstant: 512),
-            tabs.heightAnchor.constraint(equalToConstant: 470),
-            wordsHelp.widthAnchor.constraint(equalToConstant: 450),
-            replacementsHelp.widthAnchor.constraint(equalToConstant: 450),
-            vocabularyStatus.widthAnchor.constraint(equalToConstant: 330),
-            startButton.widthAnchor.constraint(equalToConstant: 450),
-            windowStatus.widthAnchor.constraint(equalToConstant: 430),
-            modeSummary.widthAnchor.constraint(equalToConstant: 430),
-            dictateHelp.widthAnchor.constraint(equalToConstant: 430),
-            testSandboxLabel.widthAnchor.constraint(equalToConstant: 430),
-            modeExplanation.widthAnchor.constraint(equalToConstant: 430),
-            polisherStatus.widthAnchor.constraint(equalToConstant: 430),
-            shortcutSummary.widthAnchor.constraint(equalToConstant: 430),
-            shortcutTip.widthAnchor.constraint(equalToConstant: 430),
-            accessHelp.widthAnchor.constraint(equalToConstant: 430),
-            accessibilityStatusLabel.widthAnchor.constraint(equalToConstant: 430),
-            aboutText.widthAnchor.constraint(equalToConstant: 430)
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            tabs.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
 
         controlWindow = NSWindow(
@@ -553,28 +477,68 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         controlWindow.title = "MacVoice"
         controlWindow.contentView = content
         controlWindow.isReleasedWhenClosed = false
-        controlWindow.minSize = NSSize(width: 540, height: 580)
+        controlWindow.minSize = NSSize(width: 540, height: 600)
         controlWindow.defaultButtonCell = startButton.cell as? NSButtonCell
         updateModeUI()
         applyAppearance(savedAppearance)
         controlWindow.center()
     }
 
+    private enum TextRole { case title, body, help }
+
+    /// The window's three text styles: section titles, body copy, and help notes.
+    private static func label(_ text: String, _ role: TextRole) -> NSTextField {
+        let field = role == .title ? NSTextField(labelWithString: text) : NSTextField(wrappingLabelWithString: text)
+        switch role {
+        case .title:
+            field.font = .systemFont(ofSize: 15, weight: .semibold)
+            field.identifier = NSUserInterfaceItemIdentifier("title")
+        case .body:
+            field.font = .systemFont(ofSize: 13)
+            field.textColor = .secondaryLabelColor
+        case .help:
+            field.font = .systemFont(ofSize: 11)
+            field.textColor = .secondaryLabelColor
+        }
+        return field
+    }
+
+    private static func row(_ views: [NSView]) -> NSStackView {
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private static var soundFeedbackEnabled: Bool {
+        UserDefaults.standard.object(forKey: "soundFeedbackEnabled") as? Bool ?? true
+    }
+
     private var modeSummary: NSTextField!
     private var tabView: NSTabView!
 
-    private func makePage(_ views: [NSView], spacing: CGFloat = 13) -> NSView {
+    /// A tab's content: views stacked at full width, with more room before
+    /// each section title than between the items inside a section.
+    private func makePage(_ views: [NSView]) -> NSView {
         let page = NSView(frame: NSRect(x: 0, y: 0, width: 490, height: 440))
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = spacing
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         page.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 18),
-            stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 18)
+            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 16)
         ])
+        for (index, view) in views.enumerated() {
+            if view.identifier?.rawValue == "title", index > 0 { stack.setCustomSpacing(20, after: views[index - 1]) }
+            let fills = view is NSScrollView || view === startButton
+                || (view as? NSTextField).map { $0.isEditable || $0.cell?.wraps == true } == true
+            if fills { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        }
         return page
     }
 
@@ -591,8 +555,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         textView.textContainerInset = NSSize(width: 4, height: 4)
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.widthAnchor.constraint(equalToConstant: 450).isActive = true
-        scroll.heightAnchor.constraint(equalToConstant: 92).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 88).isActive = true
         return (scroll, textView)
     }
 
@@ -772,7 +735,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         shortcutCaptureButton?.setAccessibilityLabel("Dictation shortcut: \(shortcutDisplay). Press to change.")
         shortcutHomeButton?.title = "Shortcut: \(shortcutDisplay)  ·  Change…"
         shortcutHomeButton?.setAccessibilityLabel("Current dictation shortcut \(shortcutDisplay). Open shortcut settings.")
-        shortcutSummary?.stringValue = "Press this anywhere to start or stop dictation. Default: Control + Option + Space."
+        shortcutSummary?.stringValue = "Press it in any app to start or stop dictation. Default: Option + Space"
         toggleMenuItem?.title = "Start Dictation (\(shortcutDisplay))"
     }
 
@@ -967,8 +930,8 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         guard accessibilityStatusLabel != nil else { return }
         let hasAccess = CGPreflightPostEventAccess()
         accessibilityStatusLabel.stringValue = hasAccess
-            ? "Accessibility: Granted · MacVoice can type text into active apps"
-            : "Accessibility: Missing · toggle MacVoice ON in System Settings"
+            ? "Accessibility is on: MacVoice can type into other apps"
+            : "Accessibility is off: turn on MacVoice in System Settings"
         accessibilityStatusLabel.textColor = hasAccess ? .systemGreen : .systemOrange
     }
 
@@ -1045,6 +1008,19 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         rebuildSessionWhenIdle()
     }
 
+    @objc private func checkForUpdates() {
+        Task { await updater.check(userInitiated: true) }
+    }
+
+    @objc private func toggleUpdateChecks(_ sender: NSButton) {
+        UserDefaults.standard.set(sender.state == .on, forKey: UpdateChecker.enabledKey)
+    }
+
+    private var isFailedState: Bool {
+        if case .failed = previousState { return true }
+        return false
+    }
+
     @objc private func toggleSoundFeedback(_ sender: NSButton) {
         let enabled = sender.state == .on
         UserDefaults.standard.set(enabled, forKey: "soundFeedbackEnabled")
@@ -1071,7 +1047,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
             contextualStrings: vocabulary.contextualStrings
         )
         let engine = TypingEngine(
-            interCharacterDelay: 0.005, newlineBehavior: .smartChatAware, smartLeadingSpace: true,
+            interCharacterDelay: 0.005, newlineBehavior: .paste, smartLeadingSpace: true,
             // Letter by letter shows text being typed and works in every app;
             // instant mode sends up to 20 characters per key event.
             charactersPerEvent: Self.animatedTyping ? 1 : 20
@@ -1088,10 +1064,8 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         let session = VoiceTypingSession(
             audioCapture: AudioCapture(), recognizer: recognizer, typingEngine: engine,
             polisher: polisher, polishingMode: mode,
-            // An on-device LLM call costs far more than the native polisher's
-            // sub-millisecond pass; give it more queue room before falling
-            // back to raw verbatim typing for the rest of the session.
-            maxPendingPolishPhrases: useAI ? 48 : 16,
+            // AI mode listens, then types everything at once on release.
+            typesOnFinish: useAI,
             vocabularyCorrector: VocabularyCorrector(words: vocabulary.words, locale: locale)
         )
         self.recognizer = recognizer
@@ -1116,7 +1090,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
         }
         switch Self.appleIntelligenceAvailability() {
         case .available:
-            polisherStatus.stringValue = "AI mode is on. Apple Intelligence further restyles each sentence on your Mac after Polished cleanup runs — entirely on-device, no network, no third-party model."
+            polisherStatus.stringValue = "AI mode is on. Apple Intelligence rewrites each dictation on your Mac when you release the shortcut — entirely on-device, no network, no third-party model."
         case .deviceNotEligible:
             polisherStatus.stringValue = "Apple Intelligence isn't available on this Mac, so AI mode is running as Polished for now."
         case .notEnabled:
@@ -1139,8 +1113,8 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
             modeSummary?.stringValue = "Selected: Polished · removes fillers, fixes capitalization, and follows spoken commands."
             modeExplanation.stringValue = "Removes fillers (um, uh), collapses stutters (\"the the\"), adds missing apostrophes, and capitalizes sentences. Say \"new line\", \"new paragraph\", \"bullet point\", \"comma\", \"question mark\", or end with \"period\". Say \"scratch that\" to remove the last sentence. In Terminal, only fillers are removed. Text is typed one sentence at a time."
         case .ai:
-            modeSummary?.stringValue = "Selected: AI · Polished cleanup, then a further on-device Apple Intelligence rewrite."
-            modeExplanation.stringValue = "Everything Polished does, plus a further restyling pass from Apple Intelligence's on-device model — entirely on this Mac. Sentences may take a moment longer to appear than in Polished mode."
+            modeSummary?.stringValue = "Selected: AI · listens, then types a clean, corrected version when you release the shortcut."
+            modeExplanation.stringValue = "Nothing is typed while you speak. When you release the shortcut, Apple Intelligence rewrites the whole dictation on this Mac and types it at once: grammar fixed, and corrections like \"at 4, sorry, 3 PM\" resolved. Everything Polished does still works."
         }
         polisherSection.isHidden = tier == .basic
         polisherSection.setAccessibilityElement(true)
@@ -1154,8 +1128,7 @@ private final class VoiceTypingAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func playSoundFeedback(for state: VoiceTypingState) {
-        let soundEnabled = UserDefaults.standard.object(forKey: "soundFeedbackEnabled") == nil || UserDefaults.standard.bool(forKey: "soundFeedbackEnabled")
-        guard soundEnabled else { return }
+        guard Self.soundFeedbackEnabled else { return }
 
         switch (previousState, state) {
         case (.idle, .listening), (.starting, .listening):

@@ -13,9 +13,9 @@ public enum NewlineBehavior: Equatable {
     case enter
     /// Send Shift+Return (commonly inserts a line break in chat fields).
     case shiftEnter
-    /// Intelligently sends Shift+Return when frontmost app is a chat app (Slack, WhatsApp, Discord, etc.),
-    /// or standard newline in text editors/IDEs.
-    case smartChatAware
+    /// Text containing a line break is pasted, so MacVoice never presses
+    /// Return: in a chat app that is "send", and nothing is sent without the user.
+    case paste
     /// Ignore newline characters.
     case omit
 }
@@ -130,98 +130,79 @@ public final class TypingEngine: TypingOutput, @unchecked Sendable {
     }
 
     private var effectiveNewlineBehavior: NewlineBehavior {
-        switch newlineBehavior {
-        case .smartChatAware:
-            return Self.isFrontmostAppChat ? .shiftEnter : .enter
-        case .newline:
-            return .enter
-        default:
-            return newlineBehavior
-        }
-    }
-
-    private static let chatBundleIdentifiers: Set<String> = [
-        "net.whatsapp.whatsapp",
-        "com.tinyspeck.slackmacgap",
-        "com.hnc.discord",
-        "ru.keepcoder.telegram",
-        "com.tdesktop.telegram",
-        "com.apple.mobilesms",
-        "com.facebook.archon",
-        "com.facebook.messenger",
-        "org.whispersystems.signal-desktop",
-        "com.microsoft.teams",
-        "com.microsoft.teams2",
-        "com.skype.skype",
-        "im.riot.app",
-        "com.tencent.xinwechat",
-        "jp.naver.line.mac",
-        "com.viber.osx",
-        "mattermost.desktop"
-    ]
-
-    // "message"/"chat" alone would also match some non-chat titles ("New
-    // Message - Gmail", a page about "Live Chat Support"). That is accepted
-    // on purpose: forcing Shift+Return there just inserts a newline, same as
-    // Return, in an ordinary field. Missing a real chat field is the costly
-    // direction — "new line" would submit half the dictation — so the list
-    // leans toward over-matching. Covers LinkedIn Messaging, Instagram Direct
-    // Messages, Google Chat, Facebook/Workplace Chat, and AI chat UIs
-    // (ChatGPT, Claude.ai, Gemini, Perplexity, Copilot) where Enter sends and
-    // Shift+Enter breaks the line, same as in a messaging app.
-    private static let chatKeywords = [
-        "slack", "whatsapp", "discord", "telegram", "messenger", "signal", "teams",
-        "chatgpt", "claude", "gemini", "perplexity", "copilot",
-        "message", "messaging", "chat"
-    ]
-
-    // Web chat detection (Slack, WhatsApp Web, ChatGPT…) only applies inside
-    // browsers; elsewhere a title like "slack_bot.py" must not change newline
-    // behavior.
-    private static let browserBundleIdentifiers: Set<String> = [
-        "com.apple.safari", "com.google.chrome", "com.google.chrome.canary", "org.mozilla.firefox",
-        "com.microsoft.edgemac", "com.brave.browser", "company.thebrowser.browser", "com.operasoftware.opera",
-        "com.vivaldi.vivaldi", "app.zen-browser.zen", "com.kagi.kagimacos"
-    ]
-
-    public static var isFrontmostAppChat: Bool {
-        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
-        let bundleID = frontmost.bundleIdentifier?.lowercased() ?? ""
-        let title = browserBundleIdentifiers.contains(bundleID) ? focusedWindowTitle(of: frontmost) : nil
-        return isChatApp(bundleIdentifier: bundleID, windowTitle: title)
-    }
-
-    /// Pure classification, separated from `isFrontmostAppChat` so it can run
-    /// against fixed inputs in tests instead of the live frontmost app.
-    static func isChatApp(bundleIdentifier: String?, windowTitle: String?) -> Bool {
-        let bundleID = bundleIdentifier?.lowercased() ?? ""
-        if chatBundleIdentifiers.contains(bundleID) { return true }
-        if chatKeywords.contains(where: { bundleID.contains($0) }) { return true }
-        guard browserBundleIdentifiers.contains(bundleID), let windowTitle else { return false }
-        let lowerTitle = windowTitle.lowercased()
-        return chatKeywords.contains(where: { lowerTitle.contains($0) })
-    }
-
-    private static func focusedWindowTitle(of app: NSRunningApplication) -> String? {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var windowValue: AnyObject?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
-              let window = windowValue else { return nil }
-        var titleValue: AnyObject?
-        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &titleValue) == .success
-        else { return nil }
-        return titleValue as? String
+        newlineBehavior == .newline ? .enter : newlineBehavior
     }
 
     /// Queue a complete string. Completion reports how many event pairs were
     /// submitted to Quartz. It cannot confirm target-app insertion.
     public func type(_ text: String, completion: ((Result<TypingReport, TypingError>) -> Void)? = nil) {
-        enqueue(text, completion: completion)
+        append(text, completion: completion)
     }
 
     /// Queue an append-only transcript chunk. Chunks are emitted in call order.
     public func append(_ text: String, completion: ((Result<TypingReport, TypingError>) -> Void)? = nil) {
-        enqueue(text, completion: completion)
+        if newlineBehavior == .paste, text.contains(where: \.isNewline) {
+            paste(text, completion: completion)
+        } else {
+            enqueue(text, completion: completion)
+        }
+    }
+
+    /// Puts `text` on the clipboard, presses Command-V, then restores what the
+    /// user had there, unless something else replaced it in the meantime.
+    public func paste(_ text: String, completion: ((Result<TypingReport, TypingError>) -> Void)? = nil) {
+        lock.lock()
+        let ticket = generation
+        queue.async { [weak self] in
+            guard let self else { return }
+            var text = text
+            if let context = self.spacingContext {
+                self.spacingContext = nil
+                text = FocusedTextContext.adjustLeadingSpacing(text, after: context)
+            }
+            let result: Result<TypingReport, TypingError>
+            if !CGPreflightPostEventAccess() {
+                result = .failure(.postEventPermissionRequired)
+            } else if IsSecureEventInputEnabled() {
+                result = .failure(.secureInputActive)
+            } else if self.lock.withLock({ self.generation != ticket }) {
+                result = .failure(.cancelled(eventPairsPosted: 0))
+            } else {
+                let board = NSPasteboard.general
+                let saved = (board.pasteboardItems ?? []).map { item in
+                    let copy = NSPasteboardItem()
+                    for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+                    return copy
+                }
+                board.clearContents()
+                board.setString(text, forType: .string)
+                // Clipboard managers skip transient items, so dictations don't fill their history.
+                board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+                let ours = board.changeCount
+                do {
+                    try self.emitter.emitPaste()
+                    result = .success(TypingReport(eventPairsPosted: 1, timeToFirstEvent: nil))
+                } catch {
+                    result = .failure(.eventCreationFailed(eventPairsPosted: 0))
+                }
+                // Apps read the clipboard after handling the keystroke, not during it.
+                Thread.sleep(forTimeInterval: 0.3)
+                if board.changeCount == ours {
+                    board.clearContents()
+                    if !saved.isEmpty { board.writeObjects(saved) }
+                }
+                if case .success = result {
+                    self.tailBeforeLastAppend = self.tail
+                    self.lastAppendKeyCount = text.count
+                    if let last = text.last { self.tail = .text(String(last)) }
+                } else {
+                    self.lastAppendKeyCount = 0
+                    self.tail = .unknown
+                }
+            }
+            if let completion { DispatchQueue.main.async { completion(result) } }
+        }
+        lock.unlock()
     }
 
     /// Cancel queued/current work. Cancellation takes effect between grapheme

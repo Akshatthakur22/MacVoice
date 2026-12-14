@@ -23,97 +23,140 @@ struct AppleIntelligencePolishingTests {
     }
 
     @available(macOS 26.0, *)
-    @Test func successfulRewriteIsUsedWithEdgesPreserved() async throws {
-        let backend = FakeBackend(.succeeds("I think we should ship it."))
+    @Test func phrasesGetNativeCleanupOnlyAndNeverCallBackend() async throws {
+        let backend = FakeBackend(.succeeds("unused"))
         let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase(" um i think we should ship it", context: PolishContext())
-        #expect(result.text == " I think we should ship it.")
+        let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
+        #expect(result.text == "I think so")
+        #expect(backend.callCount == 0)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func dictationRewriteIsUsedWithEdgesPreserved() async {
+        let backend = FakeBackend(.succeeds("I have a meeting at 3 PM."))
+        let polisher = makePolisher(backend: backend)
+        let result = await polisher.rewriteDictation(" I have a meeting at 4. Sorry, 3 PM.", context: PolishContext())
+        #expect(result == " I have a meeting at 3 PM.")
         #expect(backend.callCount == 1)
     }
 
     @available(macOS 26.0, *)
-    @Test func terminalContextNeverCallsBackend() async throws {
-        let backend = FakeBackend(.succeeds("ls -la"))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("ls -i dont", context: PolishContext(isTerminal: true))
-        #expect(result.text == "ls -i dont")
-        #expect(backend.callCount == 0)
-    }
-
-    @available(macOS 26.0, *)
-    @Test func scratchThatNeverCallsBackend() async throws {
+    @Test func terminalLineBreaksAndUnavailableNeverCallBackend() async {
         let backend = FakeBackend(.succeeds("unused"))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("Scratch that.", context: PolishContext())
-        #expect(result == PolishedPhrase(text: "", retractsPreviousPhrase: true))
-        #expect(backend.callCount == 0)
-    }
-
-    @available(macOS 26.0, *)
-    @Test func structuralLineBreakNeverCallsBackend() async throws {
-        let backend = FakeBackend(.succeeds("unused"))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("First item new line second item", context: PolishContext())
-        #expect(result.text.contains("\n"))
-        #expect(backend.callCount == 0)
-    }
-
-    @available(macOS 26.0, *)
-    @Test func unavailableUsesNativeOnlyAndNeverCallsBackend() async throws {
+        #expect(await makePolisher(backend: backend).rewriteDictation("ls -la", context: PolishContext(isTerminal: true)) == nil)
+        #expect(await makePolisher(backend: backend).rewriteDictation("First item\nSecond item", context: PolishContext()) == nil)
         for availability: AppleIntelligenceAvailability in [.deviceNotEligible, .notEnabled, .modelNotReady, .unsupportedLanguage] {
-            let backend = FakeBackend(.succeeds("unused"))
-            let polisher = makePolisher(backend: backend, availability: availability)
-            let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
-            #expect(result.text == "I think so")
-            #expect(backend.callCount == 0)
+            #expect(await makePolisher(backend: backend, availability: availability).rewriteDictation("I think so", context: PolishContext()) == nil)
+        }
+        #expect(backend.callCount == 0)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func backendFailuresKeepPolishedText() async {
+        for behavior: FakeBackend.Behavior in [
+            .throwsError, .neverResponds, .succeeds("   "), .succeeds(String(repeating: "x", count: 500)),
+            .succeeds("Sure, I'd be happy to meet tomorrow. What time would you like to meet?")
+        ] {
+            let polisher = makePolisher(backend: FakeBackend(behavior))
+            #expect(await polisher.rewriteDictation("So I was thinking maybe we could meet tomorrow", context: PolishContext()) == nil)
         }
     }
 
     @available(macOS 26.0, *)
-    @Test func backendThrowingFallsBackToNativeSilently() async throws {
-        let backend = FakeBackend(.throwsError)
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
-        #expect(result.text == "I think so")
+    @Test func typesOnceOnReleaseAfterScratchThat() async {
+        let output = RecordingOutput()
+        let polisher = makePolisher(backend: FakeBackend(.succeeds("Goodbye, everyone.")))
+        let coordinator = PolishingCoordinator(engine: output, polisher: polisher, mode: .polished, typesOnFinish: true)
+        await coordinator.begin()
+        await coordinator.consume("Hello there. Scratch that. Goodbye everyone")
+        #expect(output.appended.isEmpty)
+        await coordinator.finish()
+        #expect(output.appended == [" Goodbye, everyone."])
+    }
+
+    @Test func chunksKeepCorrectionsWithWhatTheyCorrect() {
+        let long = "We tested the new onboarding flow with twelve people this week and most of them finished it."
+        #expect(PolishingCoordinator.chunks(of: long + " Ship it Friday.", minimum: 50) == [long, " Ship it Friday."])
+        #expect(PolishingCoordinator.chunks(of: long + " Sorry, ship it Monday.", minimum: 50) == [long + " Sorry, ship it Monday."])
+        #expect(PolishingCoordinator.chunks(of: "Short one. Short two.", minimum: 50) == ["Short one. Short two."])
     }
 
     @available(macOS 26.0, *)
-    @Test func backendTimingOutFallsBackToNativeSilently() async throws {
-        let backend = FakeBackend(.neverResponds)
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
-        #expect(result.text == "I think so")
+    @Test func finishedChunksAreRewrittenBeforeRelease() async {
+        let backend = FakeBackend(.echoes)
+        let coordinator = PolishingCoordinator(
+            engine: RecordingOutput(), polisher: makePolisher(backend: backend), mode: .polished, typesOnFinish: true)
+        await coordinator.begin()
+        await coordinator.consume(String(repeating: "We reviewed the quarterly numbers together today. ", count: 4)
+                                  + "Then we planned the launch. ")
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(backend.callCount == 1) // the finished chunk, while still "speaking"
+        await coordinator.finish()
+        #expect(backend.callCount == 2) // only the last chunk waited for release
     }
 
     @available(macOS 26.0, *)
-    @Test func backendConversationalReplyFallsBackToNative() async throws {
-        // Reproduces a real failure found testing against the actual on-device
-        // model: "so yeah... maybe we could meet tomorrow" came back as "Sure,
-        // I'd be happy to meet tomorrow. What time would you like to meet?" -
-        // only ~1.2x the input's length, so length alone would have let it
-        // through. The phrase check is what catches this one.
-        let backend = FakeBackend(.succeeds("Sure, I'd be happy to meet tomorrow. What time would you like to meet?"))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase(
-            "so yeah um i was thinking maybe we could like meet tomorrow", context: PolishContext())
-        #expect(result.text == "So yeah I was thinking maybe we could like meet tomorrow")
+    @Test func failedSessionTypesPolishedTextWithoutRewrite() async {
+        let output = RecordingOutput()
+        let backend = FakeBackend(.succeeds("unused"))
+        let coordinator = PolishingCoordinator(
+            engine: output, polisher: makePolisher(backend: backend), mode: .polished, typesOnFinish: true)
+        await coordinator.begin()
+        await coordinator.consume("um i think so")
+        await coordinator.finish(rewrite: false)
+        #expect(output.appended == ["I think so"])
+        #expect(backend.callCount == 0)
+    }
+}
+
+private final class RecordingOutput: TypingOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [String] = []
+    var appended: [String] { lock.withLock { texts } }
+    func append(_ text: String, completion: ((Result<TypingReport, TypingError>) -> Void)?) {
+        lock.withLock { texts.append(text) }
+    }
+    func stop() {}
+    func drain() async {}
+}
+
+// Each rejected rewrite was produced by the real on-device model.
+@Suite("RewriteGuardTests")
+struct RewriteGuardTests {
+    @Test func acceptsResolvedSelfCorrections() {
+        #expect(RewriteGuard.accepts("I have a meeting at 3 PM.", for: "I have a meeting at 4 sorry 3 PM"))
+        #expect(RewriteGuard.accepts("The deadline is Thursday.", for: "The deadline is Friday, actually make that Thursday."))
+        #expect(RewriteGuard.accepts("Send it to Sarah.", for: "Send it to John, no wait, to Sarah."))
+        #expect(RewriteGuard.accepts("We need 6 units.", for: "We need 5 units, I mean 6 units."))
+        #expect(RewriteGuard.accepts("Oh, I have a meeting at 3 PM.", for: "Oh I have a meeting at 4 sorry 3 PM"))
+        #expect(RewriteGuard.accepts("Meet me on the fourth floor.", for: "Meet me on the third floor sorry fourth floor"))
+        #expect(RewriteGuard.accepts("The price is 25 dollars.", for: "The price is 20 dollars sorry 25 dollars"))
     }
 
-    @available(macOS 26.0, *)
-    @Test func backendGarbageOutputFallsBackToNative() async throws {
-        // Wildly different length from a short input looks like a hallucinated answer, not a rewrite.
-        let backend = FakeBackend(.succeeds(String(repeating: "x", count: 500)))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
-        #expect(result.text == "I think so")
+    @Test func acceptsOrdinaryCleanup() {
+        #expect(RewriteGuard.accepts("We were going to the store.", for: "we was going to the store"))
+        #expect(RewriteGuard.accepts("Sorry, I'm late to the meeting.", for: "Sorry I'm late to the meeting."))
+        #expect(RewriteGuard.accepts("There is no way we finish this today.", for: "There is no way we finish this today."))
+        #expect(RewriteGuard.accepts("Groceries:\n1. Milk\n2. Eggs", for: "Groceries one milk two eggs"))
+        #expect(RewriteGuard.accepts("Can you make a list for me:\n1. Milk\n2. Eggs", for: "Can you make a list for me, one milk, two eggs?"))
     }
 
-    @available(macOS 26.0, *)
-    @Test func emptyBackendOutputFallsBackToNative() async throws {
-        let backend = FakeBackend(.succeeds("   "))
-        let polisher = makePolisher(backend: backend)
-        let result = try await polisher.polishPhrase("um i think so", context: PolishContext())
-        #expect(result.text == "I think so")
+    @Test func rejectsKeepingTheWrongValue() {
+        #expect(!RewriteGuard.accepts("I have a meeting at 4 PM.", for: "I have a meeting at 4 sorry 3 PM"))
+        #expect(!RewriteGuard.accepts("My number is 555-1234.", for: "My number is 555 1234 sorry 555 1243"))
+        #expect(!RewriteGuard.accepts("Push the changes to main to the dev branch.", for: "Push the changes to main no to the dev branch"))
+        #expect(!RewriteGuard.accepts("Oh, I have a meeting at 4 PM. Sorry, 3 PM.", for: "Oh I have a meeting at 4 sorry 3 PM"))
+        #expect(!RewriteGuard.accepts("Let's use SQLite, or rather Postgres, for the prototype.",
+                                      for: "Let's use Postgres, or rather SQLite, for the prototype"))
+    }
+
+    @Test func rejectsAnswersRepliesAndInventedFacts() {
+        #expect(!RewriteGuard.accepts("The capital of France is Paris.", for: "What's the capital of France?"))
+        #expect(!RewriteGuard.accepts("25 times 4 is 100.", for: "what is 25 times 4"))
+        #expect(!RewriteGuard.accepts("No problem at all. What is the report about?", for: "Sorry for the delay on the report."))
+        #expect(!RewriteGuard.accepts("I cannot fulfill your request.", for: "I want the blue one no the red one"))
+        #expect(!RewriteGuard.accepts("Meeting at 3 PM", for: "Meeting at 3"))
+        #expect(!RewriteGuard.accepts("npm install\nnpm run build", for: "Run npm install and then npm run build"))
     }
 }
 
@@ -122,6 +165,7 @@ private final class FakeBackend: OnDeviceRewriteBackend, @unchecked Sendable {
         case succeeds(String)
         case throwsError
         case neverResponds
+        case echoes
     }
 
     private let behavior: Behavior
@@ -136,6 +180,7 @@ private final class FakeBackend: OnDeviceRewriteBackend, @unchecked Sendable {
         switch behavior {
         case .succeeds(let value): return value
         case .throwsError: throw FakeBackendError.boom
+        case .echoes: return text
         case .neverResponds:
             try await Task.sleep(for: .seconds(60))
             return text

@@ -16,6 +16,7 @@ let package = Package(
         .executableTarget(name: "TypingCoreDemo", dependencies: ["TypingCore"]),
         .executableTarget(name: "VoiceTypingApp", dependencies: ["TypingCore", "VoiceTypingCore"]),
         .executableTarget(name: "VoiceTypingBenchmark", dependencies: ["TypingCore", "VoiceTypingCore"]),
+        .executableTarget(name: "PolishBenchmark", dependencies: ["TypingCore", "VoiceTypingCore"]),
         .testTarget(
             name: "TypingCoreTests",
             dependencies: ["TypingCore", "VoiceTypingCore"],

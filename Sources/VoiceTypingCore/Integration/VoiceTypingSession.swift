@@ -40,6 +40,7 @@ public actor VoiceTypingSession {
     private let typingOutput: any TypingOutput
     private let polishingMode: PolishingMode
     private let polishingCoordinator: PolishingCoordinator
+    private let typesOnFinish: Bool
     /// Verbatim mode skips the polisher (it is meant to send the recognizer's
     /// words essentially unchanged), so without this, custom vocabulary had no
     /// way to take effect: Apple's SpeechTranscriber ignores the recognizer's
@@ -64,14 +65,12 @@ public actor VoiceTypingSession {
     /// - Parameter captureTailSeconds: How long the microphone keeps recording
     ///   after `stop()`. People release the shortcut while still finishing the
     ///   last syllable; closing the microphone at once clipped the last word.
-    /// - Parameter maxPendingPolishPhrases: How many confirmed phrases may
-    ///   queue up behind a slow polisher before the rest of the session is
-    ///   typed verbatim. Raise this for a model-backed polisher, whose
-    ///   per-phrase cost is far higher than the native one's.
+    /// - Parameter typesOnFinish: Type nothing while listening; type the
+    ///   whole dictation once, after the polisher's whole-dictation rewrite, on stop.
     public init(audioCapture: any AudioCapturing, recognizer: any SpeechRecognizer, typingEngine: any TypingOutput,
                 polisher: any TranscriptPolisher = PassthroughTranscriptPolisher(),
                 polishingMode: PolishingMode = .verbatim,
-                maxPendingPolishPhrases: Int = 16,
+                typesOnFinish: Bool = false,
                 captureTailSeconds: Double = 0.3,
                 vocabularyCorrector: VocabularyCorrector = VocabularyCorrector(words: [])) {
         self.captureTailSeconds = max(0, captureTailSeconds)
@@ -79,8 +78,9 @@ public actor VoiceTypingSession {
         self.recognizer = recognizer
         self.typingOutput = typingEngine
         self.polishingMode = polishingMode
+        self.typesOnFinish = typesOnFinish && polishingMode == .polished
         self.polishingCoordinator = PolishingCoordinator(
-            engine: typingEngine, polisher: polisher, mode: polishingMode, maxPendingPhrases: maxPendingPolishPhrases)
+            engine: typingEngine, polisher: polisher, mode: polishingMode, typesOnFinish: self.typesOnFinish)
         self.vocabularyCorrector = vocabularyCorrector
     }
 
@@ -287,6 +287,7 @@ public actor VoiceTypingSession {
         let coordinator = polishingCoordinator
         let typingOutput = self.typingOutput
         let shouldFinishPolishing = polishingMode == .polished
+        let typesOnFinish = self.typesOnFinish
         let shouldCancelAudio: Bool
         switch result {
         case .stopped: shouldCancelAudio = false
@@ -306,8 +307,9 @@ public actor VoiceTypingSession {
             await recognizer.stop()
             updateStream?.finish()
             await updates?.value
-            if shouldFinishPolishing { await coordinator.finish() }
-            if shouldCancelAudio { typingOutput.stop() }
+            if shouldFinishPolishing { await coordinator.finish(rewrite: !shouldCancelAudio) }
+            // Text held for release has not been typed yet; cancelling it would lose the whole dictation.
+            if shouldCancelAudio && !typesOnFinish { typingOutput.stop() }
             await typingOutput.drain()
         }
         cleanupTask = task
