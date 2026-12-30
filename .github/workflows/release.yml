@@ -62,18 +62,23 @@ jobs:
       # So the secret is materialized into a step output here (env: can
       # reference secrets freely), and every later step branches on that
       # output instead of the secret directly.
-      - name: Check for tap token
+      # Credential: TAP_DEPLOY_KEY, an SSH deploy key with write access to
+      # homebrew-tap only (preferred), or TAP_REPO_TOKEN, a token that can
+      # push to it.
+      - name: Check for tap credential
         id: gate
         env:
+          KEY: ${{ secrets.TAP_DEPLOY_KEY }}
           TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
-        run: echo "has_token=$([ -n "$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        run: echo "has_token=$([ -n "$KEY$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout homebrew-tap
         if: steps.gate.outputs.has_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: Akshatthakur22/homebrew-tap
-          token: ${{ secrets.TAP_REPO_TOKEN }}
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          token: ${{ secrets.TAP_REPO_TOKEN || github.token }}
           path: homebrew-tap
 
       - name: Bump version and sha256 in the cask
@@ -102,4 +107,4 @@ jobs:
 
       - name: Note why this was skipped
         if: steps.gate.outputs.has_token != 'true'
-        run: echo "TAP_REPO_TOKEN secret not set - skipping tap bump. See doc/RELEASING.md checklist. Bump it by hand with scripts/bump_cask.sh."
+        run: echo "Neither TAP_DEPLOY_KEY nor TAP_REPO_TOKEN is set - skipping tap bump. See doc/RELEASING.md checklist. Bump it by hand with scripts/bump_cask.sh."

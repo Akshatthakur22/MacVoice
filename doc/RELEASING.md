@@ -15,7 +15,7 @@ git tag v1.0.0 && git push origin v1.0.0
         │     scripts/release.sh  → builds, signs, zips MacVoice.app
         │     gh release create   → uploads MacVoice.zip to a GitHub Release
         │
-        └─ job: bump-homebrew-tap   (needs TAP_REPO_TOKEN secret - see checklist)
+        └─ job: bump-homebrew-tap   (needs TAP_DEPLOY_KEY secret - see checklist)
               checks out Akshatthakur22/homebrew-tap
               bumps version + sha256 in Casks/mac-voice.rb
               commits + pushes directly to that repo
@@ -148,11 +148,19 @@ Once you enroll:
       `Casks/` folder and push it (even with placeholder version/sha256 —
       the first real tag push will overwrite them if the token below is set
       up; otherwise run `scripts/bump_cask.sh` by hand once).
-- [ ] **Create a fine-grained GitHub PAT** scoped *only* to the
-      `homebrew-tap` repo, with "Contents: Read and write" permission (least
-      privilege — it can't touch anything else). Add it to this repo
-      (`MacVoice`) as an Actions secret named `TAP_REPO_TOKEN`
-      (Settings → Secrets and variables → Actions). Without this, the
+- [x] **Give the workflow push access to `homebrew-tap`** with a deploy
+      key (done 2026-12-30): an SSH key that can write to `homebrew-tap`
+      and nothing else, does not expire, and is not tied to a person.
+      To redo it:
+      ```sh
+      ssh-keygen -t ed25519 -N "" -f tapkey
+      gh repo deploy-key add tapkey.pub -R Akshatthakur22/homebrew-tap --allow-write \
+        --title "MacVoice release workflow (cask bump)"
+      gh secret set TAP_DEPLOY_KEY -R Akshatthakur22/MacVoice < tapkey
+      rm tapkey tapkey.pub
+      ```
+      A fine-grained PAT ("Contents: Read and write" on `homebrew-tap`
+      only) in a `TAP_REPO_TOKEN` secret also works. With neither, the
       `bump-homebrew-tap` job skips itself (by design, won't fail your run)
       and you bump the cask by hand with `scripts/bump_cask.sh`.
 - [ ] **Verify the GitHub Actions runner image** actually has the macOS 26
