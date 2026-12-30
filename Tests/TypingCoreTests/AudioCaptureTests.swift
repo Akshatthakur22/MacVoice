@@ -1,3 +1,4 @@
+import CoreAudio
 import Testing
 @testable import VoiceTypingCore
 
@@ -18,5 +19,12 @@ struct AudioCaptureTests {
         #expect(frame.frameCount == 2)
         #expect(frame.deliveryUptimeNanoseconds == 123)
     }
-}
 
+    @Test func onlyBluetoothInputsAreSkippedForTheBuiltInMicrophone() {
+        #expect(InputDevices.isBluetooth(kAudioDeviceTransportTypeBluetooth))
+        #expect(InputDevices.isBluetooth(kAudioDeviceTransportTypeBluetoothLE))
+        #expect(!InputDevices.isBluetooth(kAudioDeviceTransportTypeBuiltIn))
+        #expect(!InputDevices.isBluetooth(kAudioDeviceTransportTypeUSB))
+        #expect(!InputDevices.isBluetooth(nil))
+    }
+}

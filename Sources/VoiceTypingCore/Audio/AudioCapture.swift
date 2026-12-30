@@ -1,4 +1,6 @@
+import AudioToolbox
 import AVFAudio
+import CoreAudio
 import Foundation
 
 /// A copied, interleaved Float32 PCM block from the current microphone input.
@@ -65,7 +67,15 @@ public final class AudioCapture: AudioCapturing {
     public var onFrame: ((PCMFrame) -> Void)?
     public var onError: ((AudioCaptureError) -> Void)?
 
-    private let engine = AVAudioEngine()
+    /// Replaced whenever the microphone or its sample rate changes, and after
+    /// every device-change notification. A long-lived AVAudioEngine keeps the
+    /// input format of a device that is gone: after a Bluetooth headset
+    /// (8 kHz) disconnected, it kept downsampling the built-in microphone to
+    /// 8 kHz, or failed with "formats don't match". Not replaced on every
+    /// start: a new engine costs about 0.1 s, which would clip first words.
+    private var engine: AVAudioEngine?
+    /// The microphone and sample rate `engine` was built for.
+    private var engineInput: InputDevices.Selection?
     private let lock = NSLock()
     private let framesPerBuffer: AVAudioFrameCount
     private var running = false
@@ -81,13 +91,6 @@ public final class AudioCapture: AudioCapturing {
 
     public init(framesPerBuffer: AVAudioFrameCount = 512) {
         self.framesPerBuffer = max(1, framesPerBuffer)
-        self.configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.handleConfigurationChange()
-        }
     }
 
     /// Requests microphone permission. The host remains responsible for its
@@ -104,7 +107,7 @@ public final class AudioCapture: AudioCapturing {
             throw AudioCaptureError.permissionDenied
         }
 
-        let input = engine.inputNode
+        let (engine, input) = currentOrFreshEngine()
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw AudioCaptureError.noInputDevice
@@ -126,10 +129,52 @@ public final class AudioCapture: AudioCapturing {
         lock.lock()
         defer { lock.unlock() }
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
         running = false
         runGeneration &+= 1
+    }
+
+    /// The existing engine when it is still built for the microphone that
+    /// should be used now, otherwise a new one. Call with `lock` held.
+    private func currentOrFreshEngine() -> (AVAudioEngine, AVAudioInputNode) {
+        if let engine, let engineInput, engineInput == InputDevices.selection() {
+            let input = engine.inputNode
+            // The input node's format must still match the hardware's.
+            if input.inputFormat(forBus: 0).sampleRate == input.outputFormat(forBus: 0).sampleRate {
+                return (engine, input)
+            }
+        }
+        return makeFreshEngine()
+    }
+
+    /// Replaces the engine with a new one on the preferred microphone and
+    /// returns it with its input node. Call with `lock` held.
+    private func makeFreshEngine() -> (AVAudioEngine, AVAudioInputNode) {
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+        if let old = engine {
+            old.inputNode.removeTap(onBus: 0)
+            old.stop()
+        }
+        let engine = AVAudioEngine()
+        self.engine = engine
+        let input = engine.inputNode
+        let selection = InputDevices.selection()
+        engineInput = selection
+        if let selection, selection.overridesDefault, let unit = input.audioUnit {
+            var deviceID = selection.device
+            // Best effort: if macOS refuses, capture stays on the default input.
+            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                     &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+        return (engine, input)
     }
 
     /// The input device or its format changed (headset connected, Bluetooth
@@ -139,8 +184,8 @@ public final class AudioCapture: AudioCapturing {
         lock.lock()
         guard running else { lock.unlock(); return }
         let generation = runGeneration
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
         lock.unlock()
         restart(generation: generation, attempt: 0)
     }
@@ -152,14 +197,14 @@ public final class AudioCapture: AudioCapturing {
             self.lock.lock()
             // Stopped, or restarted by a newer change, in the meantime.
             guard self.running, self.runGeneration == generation else { self.lock.unlock(); return }
-            let input = self.engine.inputNode
+            let (engine, input) = self.makeFreshEngine()
             let format = input.outputFormat(forBus: 0)
             var failure: AudioCaptureError?
             if format.sampleRate > 0, format.channelCount > 0 {
                 self.installTap(on: input)
-                self.engine.prepare()
+                engine.prepare()
                 do {
-                    try self.engine.start()
+                    try engine.start()
                     self.lock.unlock()
                     return
                 } catch {
@@ -230,5 +275,76 @@ public final class AudioCapture: AudioCapturing {
         if let observer = configurationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+}
+
+/// Chooses the microphone. A Bluetooth headset's microphone runs in the
+/// hands-free profile: 8–16 kHz, heavily compressed, and it also drops the
+/// headset's playback to call quality while dictating. When the system
+/// default input is Bluetooth and the Mac has a built-in microphone, capture
+/// uses the built-in one. Any other default (USB, audio interface) is kept.
+public enum InputDevices {
+    public struct Selection: Equatable {
+        public let device: AudioDeviceID
+        /// True when `device` replaces the system default input.
+        public let overridesDefault: Bool
+        public let sampleRate: Float64
+    }
+
+    /// The microphone to capture from now, or nil when there is no input.
+    public static func selection() -> Selection? {
+        guard let current = defaultInput() else { return nil }
+        if isBluetooth(transportType(current)),
+           let builtIn = allDevices().first(where: { transportType($0) == kAudioDeviceTransportTypeBuiltIn && hasInput($0) }) {
+            return Selection(device: builtIn, overridesDefault: true, sampleRate: nominalSampleRate(builtIn))
+        }
+        return Selection(device: current, overridesDefault: false, sampleRate: nominalSampleRate(current))
+    }
+
+    static func isBluetooth(_ transport: UInt32?) -> Bool {
+        transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private static func address(_ selector: AudioObjectPropertySelector,
+                                _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func defaultInput() -> AudioDeviceID? {
+        var address = address(kAudioHardwarePropertyDefaultInputDevice)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+        return status == noErr && device != 0 ? device : nil
+    }
+
+    private static func transportType(_ device: AudioDeviceID) -> UInt32? {
+        var address = address(kAudioDevicePropertyTransportType)
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr ? transport : nil
+    }
+
+    private static func nominalSampleRate(_ device: AudioDeviceID) -> Float64 {
+        var address = address(kAudioDevicePropertyNominalSampleRate)
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate) == noErr ? rate : 0
+    }
+
+    private static func hasInput(_ device: AudioDeviceID) -> Bool {
+        var address = address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)
+        var size: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr && size > 0
+    }
+
+    private static func allDevices() -> [AudioDeviceID] {
+        var address = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return [] }
+        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &devices) == noErr else { return [] }
+        return devices
     }
 }
